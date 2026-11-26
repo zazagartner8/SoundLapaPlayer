@@ -3,6 +3,6 @@
     <item
         android:width="80dp"
         android:height="80dp"
-        android:drawable="@drawable/ic_soundlapa_monochrome_img"
+        android:drawable="@drawable/ic_soundlapa_foreground_img"
         android:gravity="center" />
 </layer-list>
