@@ -356,10 +356,13 @@ class AudioCacheManager(
         // 3. Reset Room cache flags for streamed tracks
         runCatching { dao.clearStreamedTracksCacheStatus() }
 
-        // 4. Clear Coil image caches & app cacheDir
+        // 4. Clear Coil image caches, PlaylistVisualCache & app cacheDir
         runCatching {
             context.imageLoader.diskCache?.clear()
             context.imageLoader.memoryCache?.clear()
+        }
+        runCatching {
+            com.example.ui.cache.PlaylistVisualCache.clearAll(context)
         }
         context.cacheDir.listFiles()?.forEach { child ->
             runCatching { child.deleteRecursively() }

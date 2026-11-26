@@ -116,81 +116,65 @@ fun GoogleAuthScreen(
                 )
                 .windowInsetsPadding(WindowInsets.safeDrawing),
         ) {
-            // Top bar: Language pills on top-left + "Continue as Guest" on top-right
-            Row(
+            // Top bar: Centered language selector pills
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .align(Alignment.TopCenter)
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                contentAlignment = Alignment.Center,
             ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                    modifier = Modifier.border(
+                        width = 1.dp,
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                        shape = CircleShape,
+                    ),
                 ) {
-                    AppLanguage.entries.forEach { lang ->
-                        val selected = currentLanguageCode == lang.code
-                        Row(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(
-                                    if (selected) accent.copy(alpha = 0.22f)
-                                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                    Row(
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 5.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        AppLanguage.entries.forEach { lang ->
+                            val selected = currentLanguageCode == lang.code
+                            Row(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (selected) accent.copy(alpha = 0.22f)
+                                        else Color.Transparent,
+                                    )
+                                    .border(
+                                        width = if (selected) 1.25.dp else 0.dp,
+                                        color = if (selected) accent else Color.Transparent,
+                                        shape = CircleShape,
+                                    )
+                                    .clickable {
+                                        haptics.tick()
+                                        onSelectLanguage(lang.code)
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 7.dp)
+                                    .testTag("auth_lang_${lang.code}"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                CountryFlagIcon(
+                                    languageCode = lang.code,
+                                    width = 20.dp,
+                                    height = 14.dp,
                                 )
-                                .border(
-                                    width = if (selected) 1.5.dp else 1.dp,
-                                    color = if (selected) accent else MaterialTheme.colorScheme.outlineVariant,
-                                    shape = CircleShape,
+                                Text(
+                                    text = lang.code.uppercase(),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (selected) accent else MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
-                                .clickable {
-                                    haptics.tick()
-                                    onSelectLanguage(lang.code)
-                                }
-                                .padding(horizontal = 11.dp, vertical = 7.dp)
-                                .testTag("auth_lang_${lang.code}"),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            CountryFlagIcon(
-                                languageCode = lang.code,
-                                width = 20.dp,
-                                height = 14.dp,
-                            )
-                            Text(
-                                text = lang.code.uppercase(),
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                color = if (selected) accent else MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                            }
                         }
                     }
-                }
-
-                OutlinedButton(
-                    onClick = {
-                        haptics.tick()
-                        showGuestWarningDialog = true
-                    },
-                    shape = CircleShape,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                    modifier = Modifier
-                        .heightIn(min = 38.dp)
-                        .testTag("auth_guest_button"),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.PersonOutline,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(Modifier.width(5.dp))
-                    Text(
-                        text = strings.authContinueAsGuest,
-                        style = MaterialTheme.typography.labelMedium,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis,
-                    )
                 }
             }
 
@@ -330,64 +314,98 @@ fun GoogleAuthScreen(
                         )
                     }
 
-                    Button(
-                        onClick = {
-                            haptics.confirm()
-                            isSigningIn = true
-                            errorMessage = null
-                            GoogleAuthManager.onGoogleSignInClicked(
-                                context = context,
-                                credentialManager = credentialManager,
-                                onAuthSuccess = {
-                                    isSigningIn = false
-                                    onAuthSuccess()
-                                },
-                                onAuthError = { msg ->
-                                    isSigningIn = false
-                                    errorMessage = msg
-                                },
-                                scope = scope,
-                                onAuthCancelled = {
-                                    isSigningIn = false
-                                },
-                            )
-                        },
-                        enabled = !isSigningIn,
-                        shape = CircleShape,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = accent,
-                            contentColor = MaterialTheme.colorScheme.onPrimary,
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 54.dp)
-                            .testTag("google_sign_in_button"),
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        if (isSigningIn) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(20.dp),
-                                strokeWidth = 2.2.dp,
-                                color = MaterialTheme.colorScheme.onPrimary,
-                            )
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Text(
-                                text = strings.authSigningInLabel,
-                                style = MaterialTheme.typography.titleMedium,
-                            )
-                        } else {
-                            Box(
-                                modifier = Modifier
-                                    .size(26.dp)
-                                    .clip(CircleShape)
-                                    .background(Color.White),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                GoogleGLogoIcon(size = 18.dp)
+                        Button(
+                            onClick = {
+                                haptics.confirm()
+                                isSigningIn = true
+                                errorMessage = null
+                                GoogleAuthManager.onGoogleSignInClicked(
+                                    context = context,
+                                    credentialManager = credentialManager,
+                                    onAuthSuccess = {
+                                        isSigningIn = false
+                                        onAuthSuccess()
+                                    },
+                                    onAuthError = { msg ->
+                                        isSigningIn = false
+                                        errorMessage = msg
+                                    },
+                                    scope = scope,
+                                    onAuthCancelled = {
+                                        isSigningIn = false
+                                    },
+                                )
+                            },
+                            enabled = !isSigningIn,
+                            shape = CircleShape,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = accent,
+                                contentColor = MaterialTheme.colorScheme.onPrimary,
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 54.dp)
+                                .testTag("google_sign_in_button"),
+                        ) {
+                            if (isSigningIn) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp),
+                                    strokeWidth = 2.2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text(
+                                    text = strings.authSigningInLabel,
+                                    style = MaterialTheme.typography.titleMedium,
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(26.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.White),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    GoogleGLogoIcon(size = 18.dp)
+                                }
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text(
+                                    text = strings.authGoogleButton,
+                                    style = MaterialTheme.typography.titleMedium,
+                                )
                             }
-                            Spacer(modifier = Modifier.width(10.dp))
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                haptics.tick()
+                                showGuestWarningDialog = true
+                            },
+                            enabled = !isSigningIn,
+                            shape = CircleShape,
+                            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("auth_guest_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PersonOutline,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
                             Text(
-                                text = strings.authGoogleButton,
-                                style = MaterialTheme.typography.titleMedium,
+                                text = strings.authContinueAsGuest,
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }

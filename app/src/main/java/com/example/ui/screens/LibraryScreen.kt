@@ -16,6 +16,7 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -83,14 +84,17 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.BlurredEdgeTreatment
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -102,7 +106,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import coil.size.Precision
 import com.example.data.local.ArtistSubscriptionEntity
+import com.example.data.local.LocalExplicitTrackIds
 import com.example.data.local.PlaylistEntity
 import com.example.data.local.PlaylistMetadataHelper
 import com.example.data.local.PlaylistWithTracks
@@ -111,22 +117,24 @@ import com.example.data.remote.FullStreamResolver
 import com.example.ui.MainUiState
 import com.example.ui.PlaylistSortMode
 import com.example.ui.StatsBackupUiState
+import com.example.ui.cache.PlaylistVisualCache
 import com.example.ui.components.CreatePlaylistDialog
 import com.example.ui.components.ListeningStatsSection
+import com.example.ui.components.OptimizedPlaylistLazyColumn
+import com.example.ui.components.PlaylistFullCoverCacheWarmer
+import com.example.ui.components.PlaylistTrackCoverPrefetcher
 import com.example.ui.components.TrackRowItem
+import com.example.ui.components.rememberSaveablePlaylistListState
 import com.example.ui.components.rememberSoundLapaHaptics
 import com.example.ui.i18n.AppStrings
 import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.shaders.LocalBatterySaverEnabled
 import com.example.ui.shaders.LocalDataSaverEnabled
 import com.example.ui.shaders.TrackCoverArtwork
-import com.example.ui.shaders.rememberIsAppForeground
 import com.example.ui.theme.LiquidRose
+import com.example.ui.theme.SoundLapMotion
 import com.example.ui.theme.expressivePressScale
 import com.example.ui.theme.resolveCoverImageData
-import kotlin.math.PI
-import kotlin.math.cos
-import kotlin.math.sin
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -160,9 +168,11 @@ fun LibraryScreen(
 ) {
     val strings = LocalAppStrings.current
     val haptics = rememberSoundLapaHaptics()
-    val libraryListState = rememberLazyListState()
-    var selectedSection by remember { mutableIntStateOf(0) }
-    var openedPlaylistId by remember { mutableStateOf<String?>(null) }
+    var selectedSection by rememberSaveable { mutableIntStateOf(0) }
+    var openedPlaylistId by rememberSaveable { mutableStateOf<String?>(null) }
+    val libraryListState = rememberSaveablePlaylistListState(
+        stateKey = "library_section_list_$selectedSection",
+    )
     var showCreatePlaylistDialog by remember { mutableStateOf(false) }
     var actionsMenuPlaylist by remember { mutableStateOf<PlaylistWithTracks?>(null) }
     var pendingDeletePlaylist by remember { mutableStateOf<PlaylistWithTracks?>(null) }
@@ -346,20 +356,19 @@ fun LibraryScreen(
         modifier = modifier.fillMaxSize(),
         contentAlignment = Alignment.TopCenter,
     ) {
-        val slideEase = remember { CubicBezierEasing(0.22f, 1f, 0.36f, 1f) }
         AnimatedContent(
             targetState = openedPlaylist,
             transitionSpec = {
                 if (targetState != null) {
-                    (slideInHorizontally(tween(290, easing = slideEase)) { it } +
-                        fadeIn(tween(200))) togetherWith
-                        (slideOutHorizontally(tween(260, easing = slideEase)) { -it / 3 } +
-                            fadeOut(tween(170)))
+                    (slideInHorizontally(SoundLapMotion.spatialGentle()) { it } +
+                        fadeIn(SoundLapMotion.effectsFast())) togetherWith
+                        (slideOutHorizontally(SoundLapMotion.spatialFast()) { -it / 3 } +
+                            fadeOut(SoundLapMotion.effectsFast()))
                 } else {
-                    (slideInHorizontally(tween(290, easing = slideEase)) { -it / 2 } +
-                        fadeIn(tween(200))) togetherWith
-                        (slideOutHorizontally(tween(260, easing = slideEase)) { it } +
-                            fadeOut(tween(170)))
+                    (slideInHorizontally(SoundLapMotion.spatialGentle()) { -it / 2 } +
+                        fadeIn(SoundLapMotion.effectsFast())) togetherWith
+                        (slideOutHorizontally(SoundLapMotion.spatialFast()) { it } +
+                            fadeOut(SoundLapMotion.effectsFast()))
                 }
             },
             contentKey = { it?.playlist?.id },
@@ -368,7 +377,9 @@ fun LibraryScreen(
             if (targetPlaylist != null) {
                 PlaylistDetailView(
                     playlistWithTracks = targetPlaylist,
-                    state = state,
+                    currentTrackId = state.playback.currentTrackId,
+                    isPlaying = state.playback.isPlaying,
+                    appLanguage = state.settings.appLanguage,
                     onBack = { openedPlaylistId = null },
                     onPlayAll = { onPlayPlaylist(targetPlaylist) },
                     onShufflePlay = { onPlayPlaylistShuffle(targetPlaylist) },
@@ -390,7 +401,34 @@ fun LibraryScreen(
                     bottomContentPadding = bottomContentPadding,
                 )
             } else {
-            LazyColumn(
+            val libraryContext = LocalContext.current
+            if (selectedSection == 0 && state.playlists.isNotEmpty()) {
+                LaunchedEffect(state.playlists) {
+                    state.playlists.take(8).forEach { pl ->
+                        val rawUrl = pl.playlist.coverArtPath?.takeIf { it.isNotBlank() }
+                            ?: pl.tracks.firstOrNull { !it.coverArtPath.isNullOrBlank() }?.coverArtPath
+                        val resolved = resolveCoverImageData(rawUrl, dataSaver = true)
+                        if (resolved != null) {
+                            PlaylistVisualCache.getOrLoadBlurredBackdrop(
+                                context = libraryContext,
+                                sourceKey = resolved.toString(),
+                                data = resolved,
+                            )
+                        }
+                    }
+                }
+            } else if (selectedSection == 1 && likedTracks.isNotEmpty()) {
+                PlaylistTrackCoverPrefetcher(
+                    listState = libraryListState,
+                    tracks = likedTracks,
+                    headerItemsCount = 2,
+                    prefetchAheadCount = 10,
+                    prefetchBehindCount = 4,
+                    targetSizePx = 224,
+                )
+            }
+            OptimizedPlaylistLazyColumn(
+                scrollStateKey = "library_section_list_$selectedSection",
                 state = libraryListState,
                 modifier = Modifier
                     .fillMaxSize()
@@ -452,7 +490,7 @@ fun LibraryScreen(
                 when (selectedSection) {
                     0 -> {
                         if (state.playlists.isEmpty()) {
-                            item(key = "empty_playlists") {
+                            item(key = "empty_playlists", contentType = "empty_playlists_card") {
                                 Surface(
                                     modifier = Modifier.fillMaxWidth(),
                                     shape = RoundedCornerShape(24.dp),
@@ -526,7 +564,7 @@ fun LibraryScreen(
                                 }
                             }
                         } else {
-                            item(key = "playlists_toolbar") {
+                            item(key = "playlists_toolbar", contentType = "playlists_toolbar") {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
@@ -639,7 +677,6 @@ fun LibraryScreen(
                                     onOpen = onOpenPl,
                                     onLongPress = onLongPressPl,
                                     onPlay = onPlayPl,
-                                    modifier = Modifier.animateItem(),
                                 )
                             }
                         }
@@ -683,7 +720,6 @@ fun LibraryScreen(
                                     onPlayClick = onPlayClick,
                                     onLikeClick = onLikeClick,
                                     onMoreClick = onMoreClick,
-                                    modifier = Modifier.animateItem(),
                                 )
                             }
                         }
@@ -1035,11 +1071,14 @@ private fun PlaylistArtworkMosaic(
 
     val imageModel = remember(resolvedData, dataSaver) {
         val data = resolvedData ?: return@remember null
+        val targetPx = if (dataSaver) 240 else 360
         ImageRequest.Builder(context)
             .data(data)
             .allowHardware(true)
-            .size(if (dataSaver) 240 else 360)
-            .crossfade(140)
+            .size(targetPx)
+            .precision(Precision.INEXACT)
+            .memoryCacheKey(PlaylistVisualCache.canonicalThumbMemoryKey(data.toString(), targetPx))
+            .crossfade(0)
             .build()
     }
 
@@ -1158,7 +1197,9 @@ private fun sortModeLabel(sortMode: PlaylistSortMode, strings: AppStrings): Stri
 @Composable
 private fun PlaylistDetailView(
     playlistWithTracks: PlaylistWithTracks,
-    state: MainUiState,
+    currentTrackId: String?,
+    isPlaying: Boolean,
+    appLanguage: String,
     onBack: () -> Unit,
     onPlayAll: () -> Unit,
     onShufflePlay: () -> Unit,
@@ -1176,16 +1217,17 @@ private fun PlaylistDetailView(
     val sortMode = remember(playlistWithTracks.playlist.sortMode) {
         PlaylistSortMode.fromRaw(playlistWithTracks.playlist.sortMode)
     }
-    val sortedTracks = remember(playlistWithTracks.tracks, sortMode) {
-        when (sortMode) {
-            PlaylistSortMode.CUSTOM -> playlistWithTracks.tracks
-            PlaylistSortMode.TITLE_ASC -> playlistWithTracks.tracks.sortedBy { it.title.lowercase() }
-            PlaylistSortMode.ADDED_DESC -> playlistWithTracks.tracks.asReversed()
-            PlaylistSortMode.DURATION_DESC -> playlistWithTracks.tracks.sortedByDescending { it.durationMs }
-            PlaylistSortMode.ARTIST_ASC -> playlistWithTracks.tracks.sortedBy { it.artist.lowercase() }
-            PlaylistSortMode.ALBUM_ASC -> playlistWithTracks.tracks.sortedBy { (it.albumTitle ?: "").lowercase() }
-        }
+    val explicitIds = LocalExplicitTrackIds.current
+    val preparedPlaylist = remember(playlistWithTracks.playlist.id, playlistWithTracks.tracks, sortMode, explicitIds) {
+        PlaylistVisualCache.getOrComputePreparedPlaylist(
+            playlistId = playlistWithTracks.playlist.id,
+            tracks = playlistWithTracks.tracks,
+            sortMode = sortMode,
+            explicitIds = explicitIds,
+        )
     }
+    val sortedTracks = preparedPlaylist.sortedTracks
+    val preparedRows = preparedPlaylist.rows
     val firstTrack = playlistWithTracks.tracks.firstOrNull()
     val backdropTrack = remember(playlistWithTracks.tracks) {
         playlistWithTracks.tracks.firstOrNull { !it.coverArtPath.isNullOrBlank() } ?: firstTrack
@@ -1198,19 +1240,10 @@ private fun PlaylistDetailView(
     val heroTint = backdropTrack?.let { Color(it.accentColorHex) } ?: accent
     val heroSecondary = backdropTrack?.let { Color(it.secondaryColorHex) } ?: accent
     val backgroundColor = MaterialTheme.colorScheme.background
-    val listState = rememberLazyListState()
+    val playlistScrollKey = "playlist_detail_${playlistWithTracks.playlist.id}_${sortMode.raw}"
+    val listState = rememberSaveablePlaylistListState(stateKey = playlistScrollKey)
     val density = LocalDensity.current
     val collapseRangePx = remember(density) { with(density) { 290.dp.toPx() } }
-    val showBanner by remember(collapseRangePx) {
-        derivedStateOf {
-            val offset = if (listState.firstVisibleItemIndex == 0) {
-                listState.firstVisibleItemScrollOffset.toFloat()
-            } else {
-                collapseRangePx
-            }
-            (offset / collapseRangePx).coerceIn(0f, 1f) < 0.99f
-        }
-    }
     val scrollOffsetProvider = remember(listState, collapseRangePx) {
         {
             if (listState.firstVisibleItemIndex == 0) {
@@ -1230,11 +1263,11 @@ private fun PlaylistDetailView(
             (offset / collapseRangePx).coerceIn(0f, 1f)
         }
     }
-    val durationLabel = remember(playlistWithTracks.tracks, state.settings.appLanguage, strings) {
+    val durationLabel = remember(playlistWithTracks.tracks, appLanguage, strings) {
         strings.playlistDurationLabel(
             formatPlaylistDurationValue(
                 tracks = playlistWithTracks.tracks,
-                appLanguage = state.settings.appLanguage,
+                appLanguage = appLanguage,
                 strings = strings,
             ),
         )
@@ -1251,30 +1284,43 @@ private fun PlaylistDetailView(
     val currentOnOpenPlaylistTrackOptions by rememberUpdatedState(onOpenPlaylistTrackOptions)
     val latestSortedTracks by rememberUpdatedState(sortedTracks)
 
+    PlaylistTrackCoverPrefetcher(
+        listState = listState,
+        tracks = sortedTracks,
+        headerItemsCount = 1,
+        prefetchAheadCount = 10,
+        prefetchBehindCount = 4,
+        targetSizePx = PlaylistVisualCache.STANDARD_THUMB_SIZE_PX,
+    )
+    PlaylistFullCoverCacheWarmer(
+        playlistId = playlistWithTracks.playlist.id,
+        tracks = sortedTracks,
+        backdropUrl = backdropCoverUrl,
+    )
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .widthIn(max = 720.dp),
         contentAlignment = Alignment.TopCenter,
     ) {
-        if (showBanner) {
-            PlaylistFloatingCoverBackdrop(
-                coverArtUrl = backdropCoverUrl,
-                fallbackTrack = backdropTrack,
-                heroAccent = heroTint,
-                heroSecondary = heroSecondary,
-                backgroundColor = backgroundColor,
-                collapseFractionProvider = collapseFractionProvider,
-                scrollOffsetProvider = scrollOffsetProvider,
-                isFastScrollingProvider = { listState.isScrollInProgress },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(430.dp)
-                    .align(Alignment.TopCenter),
-            )
-        }
+        // Static pre-blurred cover bitmap baked once off-main-thread and cached in RAM (0 real-time blur or animation)
+        PlaylistPreBlurredCoverBackdrop(
+            coverArtUrl = backdropCoverUrl,
+            fallbackTrack = backdropTrack,
+            heroAccent = heroTint,
+            heroSecondary = heroSecondary,
+            backgroundColor = backgroundColor,
+            collapseFractionProvider = collapseFractionProvider,
+            scrollOffsetProvider = scrollOffsetProvider,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(430.dp)
+                .align(Alignment.TopCenter),
+        )
 
-        LazyColumn(
+        OptimizedPlaylistLazyColumn(
+            scrollStateKey = playlistScrollKey,
             state = listState,
             modifier = Modifier
                 .fillMaxSize()
@@ -1515,11 +1561,15 @@ private fun PlaylistDetailView(
                     }
 
                     if (playlistWithTracks.tracks.size > 1) {
+                        val sortRowState = rememberSaveablePlaylistListState(
+                            stateKey = "playlist_sort_row_${playlistWithTracks.playlist.id}",
+                        )
                         LazyRow(
+                            state = sortRowState,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            item(key = "sort_label_icon") {
+                            item(key = "sort_label_icon", contentType = "sort_label") {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -1538,7 +1588,11 @@ private fun PlaylistDetailView(
                                     )
                                 }
                             }
-                            items(PlaylistSortMode.entries, key = { it.raw }) { mode ->
+                            items(
+                                items = PlaylistSortMode.entries,
+                                key = { it.raw },
+                                contentType = { "sort_chip" },
+                            ) { mode ->
                                 val isSelected = mode == sortMode
                                 FilterChip(
                                     selected = isSelected,
@@ -1570,44 +1624,49 @@ private fun PlaylistDetailView(
                 Spacer(modifier = Modifier.height(6.dp))
             }
 
-            if (sortedTracks.isNotEmpty()) {
+            if (preparedRows.isNotEmpty()) {
+                val isCustomSort = sortMode == PlaylistSortMode.CUSTOM
+                val lastIdx = preparedRows.lastIndex
+                val playlistId = playlistWithTracks.playlist.id
                 itemsIndexed(
-                    items = sortedTracks,
-                    key = { _, tr -> "pl_${tr.id}" },
+                    items = preparedRows,
+                    key = { _, row -> "pl_${playlistId}_${row.track.id}" },
                     contentType = { _, _ -> "playlist_track_row" },
-                ) { index, track ->
-                    val isCurrent = state.playback.currentTrackId == track.id
-                    val canMoveUp = sortMode == PlaylistSortMode.CUSTOM && index > 0
-                    val canMoveDown = sortMode == PlaylistSortMode.CUSTOM && index < sortedTracks.lastIndex
+                ) { index, row ->
+                    val track = row.track
+                    val isCurrent = currentTrackId == track.id
+                    val canMoveUp = isCustomSort && index > 0
+                    val canMoveDown = isCustomSort && index < lastIdx
                     val latestTrack by rememberUpdatedState(track)
-                    val latestCanMoveUp by rememberUpdatedState(canMoveUp)
-                    val latestCanMoveDown by rememberUpdatedState(canMoveDown)
-                    val onPlayClick = remember(track.id) {
+                    val onPlayRowClick = remember(track.id) {
                         {
                             haptics.tap()
                             currentOnPlayTrack(latestTrack, latestSortedTracks)
                         }
                     }
-                    val onLikeClick = remember(track.id) {
+                    val onLikeRowClick = remember(track.id) {
                         {
                             haptics.confirm()
                             currentOnToggleLike(latestTrack)
                         }
                     }
-                    val onMoreClick = remember(track.id) {
+                    val onMoreRowClick = remember(track.id, canMoveUp, canMoveDown) {
                         {
                             haptics.tick()
-                            currentOnOpenPlaylistTrackOptions(latestTrack, latestCanMoveUp, latestCanMoveDown)
+                            currentOnOpenPlaylistTrackOptions(latestTrack, canMoveUp, canMoveDown)
                         }
                     }
                     TrackRowItem(
                         track = track,
                         isCurrentTrack = isCurrent,
-                        isPlaying = isCurrent && state.playback.isPlaying,
+                        isPlaying = isCurrent && isPlaying,
                         compact = true,
-                        onPlayClick = onPlayClick,
-                        onLikeClick = onLikeClick,
-                        onMoreClick = onMoreClick,
+                        precomputedSubtitle = row.subtitle,
+                        precomputedAccentColor = row.accentColor,
+                        precomputedIsExplicit = row.isExplicit,
+                        onPlayClick = onPlayRowClick,
+                        onLikeClick = onLikeRowClick,
+                        onMoreClick = onMoreRowClick,
                     )
                 }
             } else {
@@ -1620,7 +1679,7 @@ private fun PlaylistDetailView(
 }
 
 @Composable
-private fun PlaylistFloatingCoverBackdrop(
+private fun PlaylistPreBlurredCoverBackdrop(
     coverArtUrl: String?,
     fallbackTrack: TrackEntity?,
     heroAccent: Color,
@@ -1628,32 +1687,49 @@ private fun PlaylistFloatingCoverBackdrop(
     backgroundColor: Color,
     collapseFractionProvider: () -> Float,
     scrollOffsetProvider: () -> Float,
-    isFastScrollingProvider: () -> Boolean,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    val isForeground = rememberIsAppForeground()
-    val isUiVisible = com.example.ui.shaders.LocalIsMainUiVisible.current
-    val batterySaver = LocalBatterySaverEnabled.current
-    val isFastScrolling by remember(isFastScrollingProvider) {
-        derivedStateOf { isFastScrollingProvider() }
+    val fallbackUrl = fallbackTrack?.coverArtPath?.takeIf { it.isNotBlank() && it != coverArtUrl }
+    var primaryFailed by remember(coverArtUrl) { mutableStateOf(false) }
+    var fallbackFailed by remember(fallbackUrl) { mutableStateOf(false) }
+
+    val activeUrl = when {
+        !primaryFailed && !coverArtUrl.isNullOrBlank() -> coverArtUrl
+        !fallbackFailed && !fallbackUrl.isNullOrBlank() -> fallbackUrl
+        else -> null
     }
-    var lastPhase by remember { mutableFloatStateOf(0f) }
-    val phase = if (!batterySaver && isForeground && isUiVisible && !isFastScrolling) {
-        val infiniteTransition = rememberInfiniteTransition(label = "playlistBannerFloat")
-        val animatedPhase by infiniteTransition.animateFloat(
-            initialValue = 0f,
-            targetValue = (2.0 * PI).toFloat(),
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 16_000, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart,
-            ),
-            label = "playlistBannerPhase",
+
+    val resolvedBackdropData = remember(activeUrl) {
+        resolveCoverImageData(activeUrl, dataSaver = true)
+    }
+    val cacheSourceKey = remember(resolvedBackdropData) {
+        resolvedBackdropData?.toString()
+    }
+
+    // 0ms synchronous RAM cache lookup on frame 0 so revisiting a playlist never flickers
+    var blurredBitmap by remember(cacheSourceKey) {
+        mutableStateOf(
+            cacheSourceKey?.let { PlaylistVisualCache.getBlurredBackdropFromRam(it) },
         )
-        lastPhase = animatedPhase
-        animatedPhase
-    } else {
-        lastPhase
+    }
+
+    LaunchedEffect(cacheSourceKey, resolvedBackdropData) {
+        val key = cacheSourceKey ?: return@LaunchedEffect
+        val data = resolvedBackdropData ?: return@LaunchedEffect
+        if (blurredBitmap != null) return@LaunchedEffect
+        val loaded = PlaylistVisualCache.getOrLoadBlurredBackdrop(
+            context = context,
+            sourceKey = key,
+            data = data,
+        )
+        if (loaded != null) {
+            blurredBitmap = loaded
+        } else if (!primaryFailed && activeUrl == coverArtUrl) {
+            primaryFailed = true
+        } else {
+            fallbackFailed = true
+        }
     }
 
     val fadeScrim = remember(backgroundColor) {
@@ -1664,77 +1740,41 @@ private fun PlaylistFloatingCoverBackdrop(
             1.0f to backgroundColor,
         )
     }
+    val fallbackGradient = remember(heroAccent, heroSecondary) {
+        Brush.linearGradient(
+            listOf(heroAccent.copy(alpha = 0.38f), heroSecondary.copy(alpha = 0.22f)),
+        )
+    }
 
     Box(
         modifier = modifier
+            .drawWithContent {
+                if (collapseFractionProvider() < 0.995f) {
+                    drawContent()
+                }
+            }
             .graphicsLayer {
                 alpha = (1f - collapseFractionProvider()).coerceIn(0f, 1f)
-                translationY = -scrollOffsetProvider() * 0.36f
+                translationY = -scrollOffsetProvider() * 0.30f
             }
-            .clip(RoundedCornerShape(0.dp))
             .testTag("playlist_floating_backdrop"),
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .graphicsLayer {
-                    val ampX = size.width * 0.06f
-                    val ampY = size.height * 0.07f
-                    translationX = sin(phase) * ampX
-                    translationY = cos(phase) * ampY
-                    val scale = 1.44f + 0.08f * sin(phase)
-                    scaleX = scale
-                    scaleY = scale
-                    rotationZ = sin(phase) * 3.5f
-                    alpha = 0.46f
-                }
-                .let { base ->
-                    if (batterySaver) base
-                    else base.blur(
-                        radius = 26.dp,
-                        edgeTreatment = BlurredEdgeTreatment.Rectangle,
-                    )
-                },
-        ) {
-            val resolvedBackdropData = remember(coverArtUrl) {
-                resolveCoverImageData(coverArtUrl, dataSaver = true)
-            }
-            var backdropFailed by remember(coverArtUrl) { mutableStateOf(false) }
-            val backdropRequest = remember(resolvedBackdropData, backdropFailed) {
-                if (backdropFailed || resolvedBackdropData == null) null
-                else ImageRequest.Builder(context)
-                    .data(resolvedBackdropData)
-                    .allowHardware(true)
-                    .size(160)
-                    .crossfade(false)
-                    .build()
-            }
-            if (backdropRequest != null) {
-                AsyncImage(
-                    model = backdropRequest,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    onError = { backdropFailed = true },
-                    modifier = Modifier.fillMaxSize(),
-                )
-            } else if (fallbackTrack != null) {
-                TrackCoverArtwork(
-                    track = fallbackTrack,
-                    cornerRadius = 0.dp,
-                    targetSizePx = 140,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            } else {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(
-                            Brush.linearGradient(
-                                listOf(heroAccent.copy(alpha = 0.36f), heroSecondary.copy(alpha = 0.22f)),
-                            ),
-                        ),
-                )
-            }
+        val readyBitmap = blurredBitmap
+        if (readyBitmap != null) {
+            Image(
+                bitmap = readyBitmap,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                alpha = 0.56f,
+                filterQuality = FilterQuality.Low,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(fallbackGradient),
+            )
         }
 
         Box(

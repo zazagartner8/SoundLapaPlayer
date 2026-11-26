@@ -13,6 +13,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -41,6 +42,12 @@ import com.example.ui.shaders.LocalBatterySaverEnabled
 import com.example.ui.shaders.LocalIsMainUiVisible
 
 /**
+ * Optional startup callback fired once [TopBannerVideo] has rendered its first visible frame
+ * (or immediately when battery saver disables video decoding and shows the static scrim).
+ */
+val LocalOnTopBannerReady = compositionLocalOf<(() -> Unit)?> { null }
+
+/**
  * Lightweight 15 FPS muted looped video banner rendered seamlessly behind the top utility bar.
  * Disables audio track decoding, uses a compact LoadControl for the compressed local raw asset,
  * reuses its center-crop Matrix, and pauses automatically when occluded or backgrounded.
@@ -55,8 +62,10 @@ fun TopBannerVideo(
     val lifecycleOwner = LocalLifecycleOwner.current
     val batterySaver = LocalBatterySaverEnabled.current
     val isUiVisible = LocalIsMainUiVisible.current
+    val onBannerReady = LocalOnTopBannerReady.current
     val latestBatterySaver by rememberUpdatedState(batterySaver)
     val latestIsUiVisible by rememberUpdatedState(isUiVisible)
+    val latestOnBannerReady by rememberUpdatedState(onBannerReady)
     val bg = MaterialTheme.colorScheme.background
     val isDark = bg.luminance() < 0.5f
 
@@ -64,6 +73,21 @@ fun TopBannerVideo(
     val videoHeightState = remember { mutableIntStateOf(0) }
     val transformMatrix = remember { Matrix() }
     var attachedTextureView by remember { mutableStateOf<TextureView?>(null) }
+    var hasReportedReady by remember { mutableStateOf(false) }
+    var errorRetryCount by remember { mutableIntStateOf(0) }
+
+    fun reportBannerReadyOnce() {
+        if (!hasReportedReady) {
+            hasReportedReady = true
+            latestOnBannerReady?.invoke()
+        }
+    }
+
+    LaunchedEffect(batterySaver) {
+        if (batterySaver) {
+            reportBannerReadyOnce()
+        }
+    }
 
     val exoPlayer = remember(context) {
         val compactLoadControl = DefaultLoadControl.Builder()
@@ -93,10 +117,21 @@ fun TopBannerVideo(
             }
     }
 
+    var lastMatrixKey by remember { mutableStateOf<Long>(-1L) }
+
     fun applyCenterCropMatrix(view: TextureView, videoW: Int, videoH: Int) {
-        val viewW = view.width.toFloat()
-        val viewH = view.height.toFloat()
-        if (viewW <= 0f || viewH <= 0f || videoW <= 0 || videoH <= 0) return
+        val viewWInt = view.width
+        val viewHInt = view.height
+        if (viewWInt <= 0 || viewHInt <= 0 || videoW <= 0 || videoH <= 0) return
+        val key = (viewWInt.toLong() shl 48) xor
+            (viewHInt.toLong() shl 32) xor
+            (videoW.toLong() shl 16) xor
+            videoH.toLong()
+        if (lastMatrixKey == key) return
+        lastMatrixKey = key
+
+        val viewW = viewWInt.toFloat()
+        val viewH = viewHInt.toFloat()
         val scaleX = viewW / videoW.toFloat()
         val scaleY = viewH / videoH.toFloat()
         val maxScale = maxOf(scaleX, scaleY)
@@ -159,8 +194,16 @@ fun TopBannerVideo(
                 }
             }
 
+            override fun onRenderedFirstFrame() {
+                reportBannerReadyOnce()
+            }
+
             override fun onPlayerError(error: PlaybackException) {
-                if (!latestBatterySaver && latestIsUiVisible) {
+                errorRetryCount += 1
+                if (errorRetryCount >= 2) {
+                    reportBannerReadyOnce()
+                }
+                if (!latestBatterySaver && latestIsUiVisible && errorRetryCount < 3) {
                     val videoUri = Uri.parse("android.resource://${context.packageName}/${R.raw.banner_soundlap}")
                     exoPlayer.setMediaItem(MediaItem.fromUri(videoUri))
                     exoPlayer.prepare()
@@ -258,7 +301,9 @@ fun TopBannerVideo(
                                 return true
                             }
 
-                            override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+                            override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
+                                reportBannerReadyOnce()
+                            }
                         }
                         addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
                             val tv = v as TextureView
@@ -273,11 +318,10 @@ fun TopBannerVideo(
                     }
                 },
                 update = { view ->
-                    if (view.isAvailable) {
-                        if (attachedTextureView !== view) {
-                            exoPlayer.setVideoTextureView(view)
-                            attachedTextureView = view
-                        }
+                    if (view.isAvailable && attachedTextureView !== view) {
+                        exoPlayer.setVideoTextureView(view)
+                        attachedTextureView = view
+                        lastMatrixKey = -1L
                         val vw = if (videoWidthState.intValue > 0) videoWidthState.intValue else exoPlayer.videoSize.width
                         val vh = if (videoHeightState.intValue > 0) videoHeightState.intValue else exoPlayer.videoSize.height
                         if (vw > 0 && vh > 0) {

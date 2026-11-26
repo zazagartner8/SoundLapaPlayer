@@ -73,6 +73,8 @@ object ExplicitContentDetector {
 
     private val NON_LYRIC_BRACKET_META = Regex("""\[[^\]]+\]""")
 
+    private val metadataExplicitCache = ConcurrentHashMap<String, Boolean>(512)
+
     fun containsExplicitLanguage(text: String?): Boolean {
         val raw = text?.trim().orEmpty()
         if (raw.isEmpty()) return false
@@ -84,25 +86,32 @@ object ExplicitContentDetector {
 
     fun isTrackMetadataExplicit(track: TrackEntity): Boolean {
         if (track.id in preDetectedExplicitIds) return true
-        if (containsExplicitLanguage(track.title)) return true
-        if (!track.albumTitle.isNullOrBlank() && METADATA_EXPLICIT_MARKER.containsMatchIn(track.albumTitle)) {
-            return true
+        val cacheKey = "${track.id}|${track.title.hashCode()}|${track.albumTitle.hashCode()}|${track.description.hashCode()}"
+        metadataExplicitCache[cacheKey]?.let { return it }
+        val result = when {
+            containsExplicitLanguage(track.title) -> true
+            !track.albumTitle.isNullOrBlank() && METADATA_EXPLICIT_MARKER.containsMatchIn(track.albumTitle) -> true
+            track.description.isNotBlank() && METADATA_EXPLICIT_MARKER.containsMatchIn(track.description) -> true
+            else -> false
         }
-        if (track.description.isNotBlank() && METADATA_EXPLICIT_MARKER.containsMatchIn(track.description)) {
-            return true
+        if (metadataExplicitCache.size > 3000) {
+            metadataExplicitCache.clear()
         }
-        return false
+        metadataExplicitCache[cacheKey] = result
+        return result
     }
 
     fun isLyricsExplicit(lyricsText: String?): Boolean {
         val raw = lyricsText?.trim().orEmpty()
         if (raw.isEmpty()) return false
         val normalized = raw
-            .replace(Regex("""\[[^\]]+\]"""), " ")
-            .replace(Regex("""<[^>]+>"""), " ")
+            .replace(NON_LYRIC_BRACKET_META, " ")
+            .replace(HTML_TAG_REGEX, " ")
         return RU_PROFANITY_REGEX.containsMatchIn(normalized) ||
             EN_IT_PROFANITY_REGEX.containsMatchIn(normalized)
     }
+
+    private val HTML_TAG_REGEX = Regex("""<[^>]+>""")
 
     fun isExplicit(
         track: TrackEntity,
@@ -112,3 +121,4 @@ object ExplicitContentDetector {
         return isTrackMetadataExplicit(track)
     }
 }
+

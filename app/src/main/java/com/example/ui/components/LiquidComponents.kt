@@ -12,18 +12,25 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -63,23 +70,40 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -95,10 +119,16 @@ import com.example.ui.formatDuration
 import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.shaders.TrackCoverArtwork
 import com.example.ui.theme.LiquidMint
+import com.example.ui.theme.LocalIsAmoledTheme
 import com.example.ui.theme.SoundLapMotion
 import com.example.ui.theme.expressivePressScale
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.graphics.ImageBitmap
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 @Composable
 fun SystemUtilityTopBar(
@@ -412,12 +442,15 @@ fun TrackRowItem(
     modifier: Modifier = Modifier,
     compact: Boolean = false,
     onRemoveFromPlaylistClick: (() -> Unit)? = null,
+    precomputedSubtitle: String? = null,
+    precomputedAccentColor: Color? = null,
+    precomputedIsExplicit: Boolean? = null,
 ) {
     val strings = LocalAppStrings.current
-    val subtitle = remember(track.artist, track.durationMs) {
-        "${track.artist} • ${formatDuration(track.durationMs)}"
+    val subtitle = precomputedSubtitle ?: remember(track.artist, track.durationMs) {
+        "${track.artist} • ${com.example.ui.cache.PlaylistVisualCache.formatDurationCached(track.durationMs)}"
     }
-    val trackAccent = Color(track.accentColorHex)
+    val trackAccent = precomputedAccentColor ?: Color(track.accentColorHex)
     val rowBackground = if (isCurrentTrack) {
         trackAccent.copy(alpha = 0.16f)
     } else {
@@ -430,8 +463,6 @@ fun TrackRowItem(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .expressivePressScale(pressedScale = 0.98f)
-            .clip(TrackRowShape)
             .background(rowBackground, TrackRowShape)
             .clickable(onClick = onPlayClick)
             .padding(horizontal = 8.dp, vertical = verticalPad)
@@ -447,7 +478,7 @@ fun TrackRowItem(
                 track = track,
                 modifier = Modifier.matchParentSize(),
                 cornerRadius = thumbRadius,
-                targetSizePx = if (compact) 192 else 256,
+                targetSizePx = if (compact) 144 else 224,
             )
             if (isCurrentTrack) {
                 Box(
@@ -466,9 +497,13 @@ fun TrackRowItem(
             }
         }
 
-        val explicitIds = LocalExplicitTrackIds.current
-        val isExplicit = remember(track.id, track.title, track.albumTitle, track.description, explicitIds) {
-            ExplicitContentDetector.isExplicit(track, explicitIds)
+        val isExplicit = if (precomputedIsExplicit != null) {
+            precomputedIsExplicit
+        } else {
+            val explicitIds = LocalExplicitTrackIds.current
+            remember(track.id, explicitIds) {
+                ExplicitContentDetector.isExplicit(track, explicitIds)
+            }
         }
         Column(
             modifier = Modifier.weight(1f),
@@ -501,39 +536,21 @@ fun TrackRowItem(
             )
         }
 
-        val likeIconScale by animateFloatAsState(
-            targetValue = if (track.isLiked) 1.12f else 1.0f,
-            animationSpec = SoundLapMotion.spatialBouncy(),
-            label = "rowLikeScale",
+        TrackRowLikeButton(
+            trackId = track.id,
+            isLiked = track.isLiked,
+            contentDescription = strings.cdLikeTrack,
+            onClick = onLikeClick,
         )
-        Box(
-            modifier = Modifier
-                .size(48.dp)
-                .expressivePressScale(pressedScale = 0.86f)
-                .clip(CircleShape)
-                .clickable(onClick = onLikeClick)
-                .testTag("track_like_${track.id}"),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = if (track.isLiked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                contentDescription = strings.cdLikeTrack,
-                tint = if (track.isLiked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier
-                    .size(20.dp)
-                    .graphicsLayer {
-                        scaleX = likeIconScale
-                        scaleY = likeIconScale
-                    },
-            )
-        }
 
         Box(
             modifier = Modifier
                 .size(48.dp)
-                .expressivePressScale(pressedScale = 0.88f)
-                .clip(CircleShape)
-                .clickable(onClick = onMoreClick)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = ripple(bounded = false, radius = 22.dp),
+                    onClick = onMoreClick,
+                )
                 .testTag("track_more_${track.id}"),
             contentAlignment = Alignment.Center,
         ) {
@@ -541,6 +558,65 @@ fun TrackRowItem(
                 imageVector = Icons.Rounded.MoreVert,
                 contentDescription = strings.cdMoreOptions,
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+    }
+}
+
+/**
+ * Zero-allocation like button during scroll: avoids creating an [Animatable] or hardware
+ * [graphicsLayer] unless the user actually taps Like on this visible row.
+ */
+@Composable
+private fun TrackRowLikeButton(
+    trackId: String,
+    isLiked: Boolean,
+    contentDescription: String,
+    onClick: () -> Unit,
+) {
+    var shouldAnimatePop by remember(trackId) { mutableStateOf(false) }
+
+    Box(
+        modifier = Modifier
+            .size(48.dp)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = ripple(bounded = false, radius = 22.dp),
+                onClick = {
+                    if (!isLiked) {
+                        shouldAnimatePop = true
+                    }
+                    onClick()
+                },
+            )
+            .testTag("track_like_$trackId"),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (shouldAnimatePop) {
+            val scaleAnim = remember(trackId) { Animatable(0.82f) }
+            LaunchedEffect(trackId) {
+                scaleAnim.animateTo(1.16f, SoundLapMotion.spatialBouncy())
+                scaleAnim.animateTo(1f, SoundLapMotion.spatialFast())
+                shouldAnimatePop = false
+            }
+            Icon(
+                imageVector = if (isLiked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                contentDescription = contentDescription,
+                tint = if (isLiked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier
+                    .size(20.dp)
+                    .graphicsLayer {
+                        val s = scaleAnim.value
+                        scaleX = s
+                        scaleY = s
+                    },
+            )
+        } else {
+            Icon(
+                imageVector = if (isLiked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                contentDescription = contentDescription,
+                tint = if (isLiked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.size(20.dp),
             )
         }
@@ -629,6 +705,7 @@ fun FloatingMiniPlayer(
             Modifier
         }
 
+        val isAmoled = LocalIsAmoledTheme.current
         Surface(
             modifier = (if (animatedVisibilityScope != null) modifier else Modifier)
                 .fillMaxWidth()
@@ -643,13 +720,13 @@ fun FloatingMiniPlayer(
                 .clickable(onClick = onExpand)
                 .testTag("floating_mini_player"),
             shape = MiniPlayerShape,
-            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.90f),
+            color = if (isAmoled) Color(0xFF0A0A0D) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.90f),
             contentColor = MaterialTheme.colorScheme.onSurface,
-            tonalElevation = 10.dp,
-            shadowElevation = 12.dp,
+            tonalElevation = if (isAmoled) 0.dp else 10.dp,
+            shadowElevation = if (isAmoled) 0.dp else 12.dp,
         ) {
             Box(
-                modifier = Modifier.background(bgBrush),
+                modifier = if (isAmoled) Modifier else Modifier.background(bgBrush),
             ) {
             Column {
                 Row(
@@ -803,18 +880,35 @@ private fun MiniPlayerProgressLine(
         }
     }
 
-    LinearProgressIndicator(
-        progress = { animFraction.value.coerceIn(0f, 1f) },
+    val primaryColor = MaterialTheme.colorScheme.primary
+    val trackBgColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.14f)
+    Canvas(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 12.dp)
             .padding(bottom = 3.dp)
-            .height(3.dp)
-            .clip(CircleShape),
-        color = MaterialTheme.colorScheme.primary,
-        trackColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.14f),
-        strokeCap = StrokeCap.Round,
-    )
+            .height(3.dp),
+    ) {
+        val stroke = size.height
+        val y = stroke * 0.5f
+        val fraction = animFraction.value.coerceIn(0f, 1f)
+        drawLine(
+            color = trackBgColor,
+            start = androidx.compose.ui.geometry.Offset(0f, y),
+            end = androidx.compose.ui.geometry.Offset(size.width, y),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round,
+        )
+        if (fraction > 0.001f) {
+            drawLine(
+                color = primaryColor,
+                start = androidx.compose.ui.geometry.Offset(0f, y),
+                end = androidx.compose.ui.geometry.Offset(size.width * fraction, y),
+                strokeWidth = stroke,
+                cap = StrokeCap.Round,
+            )
+        }
+    }
 }
 
 @Composable
@@ -824,66 +918,368 @@ fun LiquidBottomNavBar(
     modifier: Modifier = Modifier,
 ) {
     val strings = LocalAppStrings.current
+    val haptics = rememberSoundLapaHaptics()
+    val accent = MaterialTheme.colorScheme.primary
+    val unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
-    val pillColor = if (isDark) Color(0xFF171520) else Color(0xFFFFFFFF)
-    val pillStroke = if (isDark) {
-        Color.White.copy(alpha = 0.10f)
-    } else {
-        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+    val isAmoled = LocalIsAmoledTheme.current
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+
+    val tabs = remember {
+        listOf(SoundLapaTab.HOME, SoundLapaTab.SEARCH, SoundLapaTab.LIBRARY)
+    }
+    val selectedIndex = when (selectedTab) {
+        SoundLapaTab.HOME -> 0
+        SoundLapaTab.SEARCH -> 1
+        SoundLapaTab.LIBRARY -> 2
+    }
+
+    // Frozen-until-touch state machine:
+    // While idle (!isInteractive), the entire nav bar renders ONE flat pre-composited ImageBitmap
+    // with zero active animations, zero graphicsLayer reads, and zero per-frame redraws.
+    var isInteractive by remember { mutableStateOf(false) }
+    var optimisticIndex by remember { mutableIntStateOf(selectedIndex) }
+    var isDragging by remember { mutableStateOf(false) }
+    var dragPreviewIndex by remember { mutableIntStateOf(selectedIndex) }
+    var pendingNavJob by remember { mutableStateOf<Job?>(null) }
+    var settleAnimJob by remember { mutableStateOf<Job?>(null) }
+    val lensPosition = remember { Animatable(selectedIndex.toFloat()) }
+
+    val currentOnSelectTab by rememberUpdatedState(onSelectTab)
+
+    fun animateLensAndFreeze(targetIndex: Int) {
+        settleAnimJob?.cancel()
+        settleAnimJob = scope.launch {
+            try {
+                if (abs(lensPosition.value - targetIndex.toFloat()) > 0.001f) {
+                    lensPosition.animateTo(
+                        targetValue = targetIndex.toFloat(),
+                        animationSpec = spring(
+                            dampingRatio = 0.72f,
+                            stiffness = 420f,
+                        ),
+                    )
+                }
+            } finally {
+                if (!isDragging) {
+                    isInteractive = false
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(selectedIndex) {
+        if (!isDragging && pendingNavJob?.isActive != true) {
+            if (optimisticIndex != selectedIndex || abs(lensPosition.value - selectedIndex.toFloat()) > 0.001f) {
+                isInteractive = true
+                optimisticIndex = selectedIndex
+                dragPreviewIndex = selectedIndex
+                animateLensAndFreeze(selectedIndex)
+            }
+        }
+    }
+
+    fun dispatchDeferredTabNavigation(target: Int) {
+        pendingNavJob?.cancel()
+        pendingNavJob = scope.launch {
+            // Let the pre-baked glass lens kick off smoothly on frame 0 before
+            // NavHost composes the destination screen and starts the horizontal slide.
+            withFrameNanos { }
+            currentOnSelectTab(tabs[target])
+        }
+    }
+
+    fun selectTabSmoothly(targetIndex: Int) {
+        val clamped = targetIndex.coerceIn(0, tabs.lastIndex)
+        if (optimisticIndex == clamped && !isDragging && abs(lensPosition.value - clamped.toFloat()) <= 0.001f) {
+            isInteractive = false
+            return
+        }
+        isInteractive = true
+        if (optimisticIndex != clamped) {
+            haptics.tick()
+        }
+        optimisticIndex = clamped
+        dragPreviewIndex = clamped
+        animateLensAndFreeze(clamped)
+        dispatchDeferredTabNavigation(clamped)
     }
 
     Box(
         modifier = modifier
             .fillMaxWidth()
             .windowInsetsPadding(WindowInsets.navigationBars)
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .padding(horizontal = 18.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Surface(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
+                .height(64.dp)
                 .testTag("floating_telegram_bottom_nav"),
-            shape = CircleShape,
-            color = pillColor,
-            contentColor = MaterialTheme.colorScheme.onSurface,
-            tonalElevation = 0.dp,
-            shadowElevation = 14.dp,
-            border = androidx.compose.foundation.BorderStroke(0.75.dp, pillStroke),
         ) {
-            Row(
+            val capsuleWidthPx = constraints.maxWidth.coerceAtLeast(1)
+            val capsuleHeightPx = constraints.maxHeight.coerceAtLeast(1)
+            val innerPadHPx = with(density) { 7.dp.toPx() }
+            val innerPadVPx = with(density) { 6.dp.toPx() }
+            val tabCount = tabs.size
+            val innerWidthPx = (capsuleWidthPx - innerPadHPx * 2f).coerceAtLeast(1f)
+            val innerHeightPx = (capsuleHeightPx - innerPadVPx * 2f).roundToInt().coerceAtLeast(1)
+            val slotWidthPx = innerWidthPx / tabCount
+            val pillHorizontalInsetPx = with(density) { 4.dp.toPx() }
+            val pillWidthPx = (slotWidthPx - pillHorizontalInsetPx * 2f).roundToInt().coerceAtLeast(48)
+            val pillWidthDp = with(density) { pillWidthPx.toDp() }
+            val glowSizePx = with(density) { 38.dp.roundToPx() }.coerceAtLeast(1)
+            val iconLiftMaxPx = with(density) { -2.dp.toPx() }
+
+            // Pre-baked offscreen sprites + 3 frozen full-bar static snapshots
+            val glassSprites = rememberNavBarGlassSprites(
+                capsuleWidthPx = capsuleWidthPx,
+                capsuleHeightPx = capsuleHeightPx,
+                pillWidthPx = pillWidthPx,
+                pillHeightPx = innerHeightPx,
+                glowSizePx = glowSizePx,
+                isDark = isDark,
+                isAmoled = isAmoled,
+                accent = accent,
+                unselectedIconColor = unselectedIconColor,
+                density = density.density,
+            )
+
+            // Instant wake on first pointer press, keeping the bar completely frozen until touched
+            val wakeOnTouchModifier = Modifier.pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        when (event.type) {
+                            PointerEventType.Press -> {
+                                if (!isInteractive) {
+                                    isInteractive = true
+                                }
+                            }
+                            PointerEventType.Release -> {
+                                // If the user touched and released without dragging or changing tab, freeze right back
+                                if (!isDragging && settleAnimJob?.isActive != true &&
+                                    abs(lensPosition.value - optimisticIndex.toFloat()) <= 0.001f
+                                ) {
+                                    isInteractive = false
+                                }
+                            }
+                            else -> Unit
+                        }
+                    }
+                }
+            }
+
+            if (!isInteractive) {
+                // MODE 1: COMPLETELY FROZEN STATIC SNAPSHOT (1 drawImage, 0 animations, 0 redraws)
+                val frozenIndex = optimisticIndex.coerceIn(0, glassSprites.frozenTabBitmaps.lastIndex)
+                val frozenBitmap = glassSprites.frozenTabBitmaps[frozenIndex]
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    drawImage(
+                        image = frozenBitmap,
+                        topLeft = Offset(
+                            x = -glassSprites.capsulePadPx.toFloat(),
+                            y = -glassSprites.capsulePadPx.toFloat(),
+                        ),
+                    )
+                }
+            } else {
+                // MODE 2: LIVE INTERACTIVE CAPSULE LAYER
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    drawImage(
+                        image = glassSprites.capsuleBitmap,
+                        topLeft = Offset(
+                            x = -glassSprites.capsulePadPx.toFloat(),
+                            y = -glassSprites.capsulePadPx.toFloat(),
+                        ),
+                    )
+                }
+            }
+
+            // Interactive touch/drag overlay (always listening for touch so wake is 0ms instant)
+            Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 5.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically,
+                    .fillMaxSize()
+                    .then(wakeOnTouchModifier)
+                    .padding(horizontal = 7.dp, vertical = 6.dp)
+                    .pointerInput(slotWidthPx, tabCount) {
+                        var lastHapticSlot = optimisticIndex
+                        fun mapXToRubberBandSlot(rawX: Float): Float {
+                            val rawSlot = (rawX / slotWidthPx) - 0.5f
+                            val maxSlot = (tabCount - 1).toFloat()
+                            return when {
+                                rawSlot < 0f -> (rawSlot * 0.28f).coerceAtLeast(-0.14f)
+                                rawSlot > maxSlot -> (maxSlot + (rawSlot - maxSlot) * 0.28f).coerceAtMost(maxSlot + 0.14f)
+                                else -> rawSlot
+                            }
+                        }
+                        detectHorizontalDragGestures(
+                            onDragStart = { startOffset ->
+                                pendingNavJob?.cancel()
+                                settleAnimJob?.cancel()
+                                isInteractive = true
+                                isDragging = true
+                                val mapped = mapXToRubberBandSlot(startOffset.x)
+                                val snapped = mapped.roundToInt().coerceIn(0, tabCount - 1)
+                                lastHapticSlot = snapped
+                                dragPreviewIndex = snapped
+                                scope.launch {
+                                    lensPosition.snapTo(mapped)
+                                }
+                            },
+                            onHorizontalDrag = { change, _ ->
+                                change.consume()
+                                val mapped = mapXToRubberBandSlot(change.position.x)
+                                val snapped = mapped.roundToInt().coerceIn(0, tabCount - 1)
+                                if (snapped != lastHapticSlot) {
+                                    lastHapticSlot = snapped
+                                    dragPreviewIndex = snapped
+                                    haptics.tick()
+                                }
+                                scope.launch {
+                                    lensPosition.snapTo(mapped)
+                                }
+                            },
+                            onDragEnd = {
+                                val target = lensPosition.value.roundToInt().coerceIn(0, tabCount - 1)
+                                isDragging = false
+                                optimisticIndex = target
+                                dragPreviewIndex = target
+                                animateLensAndFreeze(target)
+                                dispatchDeferredTabNavigation(target)
+                            },
+                            onDragCancel = {
+                                val target = optimisticIndex.coerceIn(0, tabCount - 1)
+                                isDragging = false
+                                dragPreviewIndex = target
+                                animateLensAndFreeze(target)
+                            },
+                        )
+                    },
             ) {
-                NavTabItem(
-                    selected = selectedTab == SoundLapaTab.HOME,
-                    label = strings.tabHome,
-                    selectedIconRes = R.drawable.ic_nav_home_filled,
-                    unselectedIconRes = R.drawable.ic_nav_home_outline,
-                    testTag = "nav_tab_home",
-                    onClick = { onSelectTab(SoundLapaTab.HOME) },
-                    modifier = Modifier.weight(1f),
-                )
-                NavTabItem(
-                    selected = selectedTab == SoundLapaTab.SEARCH,
-                    label = strings.tabSearch,
-                    selectedIconRes = R.drawable.ic_nav_search_filled,
-                    unselectedIconRes = R.drawable.ic_nav_search_outline,
-                    testTag = "nav_tab_search",
-                    onClick = { onSelectTab(SoundLapaTab.SEARCH) },
-                    modifier = Modifier.weight(1f),
-                )
-                NavTabItem(
-                    selected = selectedTab == SoundLapaTab.LIBRARY,
-                    label = strings.tabLibrary,
-                    selectedIconRes = R.drawable.ic_nav_library_filled,
-                    unselectedIconRes = R.drawable.ic_nav_library_outline,
-                    testTag = "nav_tab_library",
-                    onClick = { onSelectTab(SoundLapaTab.LIBRARY) },
-                    modifier = Modifier.weight(1f),
-                )
+                if (!isInteractive) {
+                    // Invisible zero-draw hitboxes preserving >=48dp touch targets, testTags & TalkBack semantics
+                    Row(
+                        modifier = Modifier.fillMaxSize(),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val hitItems = listOf(
+                            Triple(0, strings.tabHome, "nav_tab_home"),
+                            Triple(1, strings.tabSearch, "nav_tab_search"),
+                            Triple(2, strings.tabLibrary, "nav_tab_library"),
+                        )
+                        hitItems.forEach { (idx, label, tag) ->
+                            val isSel = optimisticIndex == idx
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                                    .minimumInteractiveComponentSize()
+                                    .semantics {
+                                        contentDescription = label
+                                        role = Role.Tab
+                                        selected = isSel
+                                    }
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                        onClick = { selectTabSmoothly(idx) },
+                                    )
+                                    .testTag(tag),
+                            )
+                        }
+                    }
+                } else {
+                    val dragLift by animateFloatAsState(
+                        targetValue = if (isDragging) 1f else 0f,
+                        animationSpec = spring(
+                            dampingRatio = 0.66f,
+                            stiffness = 460f,
+                        ),
+                        label = "ios26LensLift",
+                    )
+
+                    // Sliding pre-baked 3D Liquid Glass lens — pure RenderNode transform!
+                    Canvas(
+                        modifier = Modifier
+                            .width(pillWidthDp)
+                            .fillMaxHeight()
+                            .graphicsLayer {
+                                translationX = lensPosition.value * slotWidthPx + pillHorizontalInsetPx
+                                val targetF = if (isDragging) dragPreviewIndex.toFloat() else optimisticIndex.toFloat()
+                                val travelDelta = abs(lensPosition.value - targetF).coerceIn(0f, 1f)
+                                val velFactor = (abs(lensPosition.velocity) / 14f).coerceIn(0f, 1f)
+                                val stretch = maxOf(travelDelta * 0.75f, velFactor)
+                                scaleX = 1f + stretch * 0.16f + dragLift * 0.06f
+                                scaleY = 1f - stretch * 0.05f + dragLift * 0.09f
+                            },
+                    ) {
+                        drawImage(
+                            image = glassSprites.lensBitmap,
+                            topLeft = Offset(
+                                x = -glassSprites.lensPadPx.toFloat(),
+                                y = -glassSprites.lensPadPx.toFloat(),
+                            ),
+                        )
+                    }
+
+                    // Foreground icon-only tabs (minimum 48dp touch targets)
+                    val activeHighlightIndex = if (isDragging) dragPreviewIndex else optimisticIndex
+                    Row(
+                        modifier = Modifier.fillMaxSize(),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        NavTabItem(
+                            index = 0,
+                            lensPositionProvider = { lensPosition.value },
+                            iconGlowBitmap = glassSprites.iconGlowBitmap,
+                            selected = activeHighlightIndex == 0,
+                            label = strings.tabHome,
+                            selectedIconRes = R.drawable.ic_nav_home_filled,
+                            unselectedIconRes = R.drawable.ic_nav_home_outline,
+                            iconLiftMaxPx = iconLiftMaxPx,
+                            testTag = "nav_tab_home",
+                            onClick = { selectTabSmoothly(0) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
+                        )
+                        NavTabItem(
+                            index = 1,
+                            lensPositionProvider = { lensPosition.value },
+                            iconGlowBitmap = glassSprites.iconGlowBitmap,
+                            selected = activeHighlightIndex == 1,
+                            label = strings.tabSearch,
+                            selectedIconRes = R.drawable.ic_nav_search_filled,
+                            unselectedIconRes = R.drawable.ic_nav_search_outline,
+                            iconLiftMaxPx = iconLiftMaxPx,
+                            testTag = "nav_tab_search",
+                            onClick = { selectTabSmoothly(1) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
+                        )
+                        NavTabItem(
+                            index = 2,
+                            lensPositionProvider = { lensPosition.value },
+                            iconGlowBitmap = glassSprites.iconGlowBitmap,
+                            selected = activeHighlightIndex == 2,
+                            label = strings.tabLibrary,
+                            selectedIconRes = R.drawable.ic_nav_library_filled,
+                            unselectedIconRes = R.drawable.ic_nav_library_outline,
+                            iconLiftMaxPx = iconLiftMaxPx,
+                            testTag = "nav_tab_library",
+                            onClick = { selectTabSmoothly(2) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
+                        )
+                    }
+                }
             }
         }
     }
@@ -891,66 +1287,63 @@ fun LiquidBottomNavBar(
 
 @Composable
 private fun NavTabItem(
+    index: Int,
+    lensPositionProvider: () -> Float,
+    iconGlowBitmap: ImageBitmap,
     selected: Boolean,
     label: String,
     selectedIconRes: Int,
     unselectedIconRes: Int,
+    iconLiftMaxPx: Float,
     testTag: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val accent = MaterialTheme.colorScheme.primary
-    val iconScale by animateFloatAsState(
-        targetValue = if (selected) 1.09f else 0.96f,
-        animationSpec = SoundLapMotion.spatialBouncy(),
-        label = "navIconScale",
-    )
+    val interactionSource = remember { MutableInteractionSource() }
+
     val iconTint by animateColorAsState(
         targetValue = if (selected) accent else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
-        animationSpec = SoundLapMotion.effectsFast(),
+        animationSpec = tween(160),
         label = "navIconTint",
     )
-    val labelColor by animateColorAsState(
-        targetValue = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.70f),
-        animationSpec = SoundLapMotion.effectsFast(),
-        label = "navLabelColor",
-    )
 
-    Column(
+    Box(
         modifier = modifier
-            .expressivePressScale(pressedScale = 0.92f)
-            .clip(RoundedCornerShape(18.dp))
-            .clickable(onClick = onClick)
-            .padding(vertical = 6.dp)
-            .testTag(testTag),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        Box(
-            modifier = Modifier
-                .clip(RoundedCornerShape(14.dp))
-                .background(if (selected) accent.copy(alpha = 0.13f) else Color.Transparent)
-                .padding(horizontal = 16.dp, vertical = 4.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                painter = painterResource(if (selected) selectedIconRes else unselectedIconRes),
-                contentDescription = label,
-                tint = iconTint,
-                modifier = Modifier
-                    .size(22.dp)
-                    .scale(iconScale),
+            .minimumInteractiveComponentSize()
+            .clip(CircleShape)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = ripple(bounded = true, color = accent.copy(alpha = 0.24f)),
+                onClick = onClick,
             )
+            .testTag(testTag),
+        contentAlignment = Alignment.Center,
+    ) {
+        // Pre-baked radial accent glow driven purely via RenderNode alpha (zero shader allocations)
+        Canvas(
+            modifier = Modifier
+                .size(38.dp)
+                .graphicsLayer {
+                    val proximity = (1f - abs(lensPositionProvider() - index.toFloat())).coerceIn(0f, 1f)
+                    alpha = if (proximity > 0.04f) proximity else 0f
+                },
+        ) {
+            drawImage(image = iconGlowBitmap)
         }
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelMedium,
-            fontSize = 11.sp,
-            lineHeight = 13.sp,
-            fontWeight = FontWeight.Bold,
-            color = labelColor,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+        Icon(
+            painter = painterResource(if (selected) selectedIconRes else unselectedIconRes),
+            contentDescription = label,
+            tint = iconTint,
+            modifier = Modifier
+                .size(24.dp)
+                .graphicsLayer {
+                    val proximity = (1f - abs(lensPositionProvider() - index.toFloat())).coerceIn(0f, 1f)
+                    val s = 0.94f + 0.20f * proximity
+                    scaleX = s
+                    scaleY = s
+                    translationY = iconLiftMaxPx * proximity
+                },
         )
     }
 }
@@ -962,60 +1355,49 @@ fun LiquidNavigationRail(
     modifier: Modifier = Modifier,
 ) {
     val strings = LocalAppStrings.current
+    val haptics = rememberSoundLapaHaptics()
     val accent = MaterialTheme.colorScheme.primary
+    val isAmoled = LocalIsAmoledTheme.current
     NavigationRail(
         modifier = modifier,
-        containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f),
+        containerColor = if (isAmoled) Color.Black else MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
     ) {
         Spacer(modifier = Modifier.height(16.dp))
-        NavigationRailItem(
-            selected = selectedTab == SoundLapaTab.HOME,
-            onClick = { onSelectTab(SoundLapaTab.HOME) },
-            icon = {
-                Icon(
-                    painter = painterResource(
-                        if (selectedTab == SoundLapaTab.HOME) R.drawable.ic_nav_home_filled
-                        else R.drawable.ic_nav_home_outline,
-                    ),
-                    contentDescription = strings.tabHome,
-                    modifier = Modifier.size(22.dp),
-                )
-            },
-            label = { Text(strings.tabHome) },
-            colors = NavigationRailItemDefaults.colors(indicatorColor = accent.copy(alpha = 0.18f)),
+        val items = listOf(
+            Triple(SoundLapaTab.HOME, strings.tabHome, R.drawable.ic_nav_home_filled to R.drawable.ic_nav_home_outline),
+            Triple(SoundLapaTab.SEARCH, strings.tabSearch, R.drawable.ic_nav_search_filled to R.drawable.ic_nav_search_outline),
+            Triple(SoundLapaTab.LIBRARY, strings.tabLibrary, R.drawable.ic_nav_library_filled to R.drawable.ic_nav_library_outline),
         )
-        NavigationRailItem(
-            selected = selectedTab == SoundLapaTab.SEARCH,
-            onClick = { onSelectTab(SoundLapaTab.SEARCH) },
-            icon = {
-                Icon(
-                    painter = painterResource(
-                        if (selectedTab == SoundLapaTab.SEARCH) R.drawable.ic_nav_search_filled
-                        else R.drawable.ic_nav_search_outline,
-                    ),
-                    contentDescription = strings.tabSearch,
-                    modifier = Modifier.size(22.dp),
-                )
-            },
-            label = { Text(strings.tabSearch) },
-            colors = NavigationRailItemDefaults.colors(indicatorColor = accent.copy(alpha = 0.18f)),
-        )
-        NavigationRailItem(
-            selected = selectedTab == SoundLapaTab.LIBRARY,
-            onClick = { onSelectTab(SoundLapaTab.LIBRARY) },
-            icon = {
-                Icon(
-                    painter = painterResource(
-                        if (selectedTab == SoundLapaTab.LIBRARY) R.drawable.ic_nav_library_filled
-                        else R.drawable.ic_nav_library_outline,
-                    ),
-                    contentDescription = strings.tabLibrary,
-                    modifier = Modifier.size(22.dp),
-                )
-            },
-            label = { Text(strings.tabLibrary) },
-            colors = NavigationRailItemDefaults.colors(indicatorColor = accent.copy(alpha = 0.18f)),
-        )
+        items.forEach { (tab, label, icons) ->
+            val selected = selectedTab == tab
+            val scale by animateFloatAsState(
+                targetValue = if (selected) 1.15f else 0.95f,
+                animationSpec = spring(dampingRatio = 0.56f, stiffness = 420f),
+                label = "railIconScale_${tab.name}",
+            )
+            NavigationRailItem(
+                selected = selected,
+                onClick = {
+                    if (!selected) haptics.tick()
+                    onSelectTab(tab)
+                },
+                icon = {
+                    Icon(
+                        painter = painterResource(if (selected) icons.first else icons.second),
+                        contentDescription = label,
+                        modifier = Modifier
+                            .size(24.dp)
+                            .scale(scale),
+                    )
+                },
+                alwaysShowLabel = false,
+                colors = NavigationRailItemDefaults.colors(
+                    selectedIconColor = accent,
+                    unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                    indicatorColor = accent.copy(alpha = 0.22f),
+                ),
+            )
+        }
     }
 }
 

@@ -619,7 +619,7 @@ fun NowPlayingSheet(
                         .fillMaxWidth()
                         .weight(1f),
                 ) {
-                    val peekReserved = 66.dp
+                    val peekReserved = if (musicVideoState.isVideoModeEnabled) 0.dp else 66.dp
                     val firstFoldHeight = (maxHeight - peekReserved).coerceAtLeast(440.dp)
                     val isVideoModeActive = musicVideoState.isVideoModeEnabled && stream != null
 
@@ -666,16 +666,16 @@ fun NowPlayingSheet(
                                     Box(
                                         modifier = Modifier
                                             .fillMaxSize()
-                                            .padding(if (isVideoModeActive) 0.dp else 3.dp)
-                                            .clip(RoundedCornerShape(if (isVideoModeActive) 28.dp else 25.dp))
-                                            .background(if (isVideoModeActive) Color(0xFF09080D) else Color.Transparent),
+                                            .padding(if (musicVideoState.isVideoModeEnabled) 0.dp else 3.dp)
+                                            .clip(RoundedCornerShape(if (musicVideoState.isVideoModeEnabled) 28.dp else 25.dp))
+                                            .background(if (musicVideoState.isVideoModeEnabled) Color(0xFF09080D) else Color.Transparent),
                                     ) {
                                         TrackCoverArtwork(
                                             track = track,
                                             modifier = Modifier
                                                 .fillMaxSize()
                                                 .then(sharedCoverModifier)
-                                                .graphicsLayer { alpha = if (isVideoModeActive) 0f else 1f },
+                                                .graphicsLayer { alpha = if (musicVideoState.isVideoModeEnabled) 0f else 1f },
                                             cornerRadius = 25.dp,
                                             targetSizePx = 1080,
                                             crossfade = true,
@@ -1007,6 +1007,7 @@ fun NowPlayingSheet(
                                 NowPlayingBottomDock(
                                     nextTrack = nextTrack,
                                     queueCount = queueCount,
+                                    showNextTrackPreview = !musicVideoState.isVideoModeEnabled,
                                     onOpenQueue = {
                                         haptics.tick()
                                         onOpenQueue()
@@ -1019,22 +1020,26 @@ fun NowPlayingSheet(
                             }
                         }
 
-                        // Spotify-style Lyrics Preview Card peeking naturally at bottom edge of first fold
-                        Spacer(modifier = Modifier.height(8.dp))
+                        if (!musicVideoState.isVideoModeEnabled) {
+                            // Spotify-style Lyrics Preview Card peeking naturally at bottom edge of first fold
+                            Spacer(modifier = Modifier.height(8.dp))
 
-                        LyricsPreviewCard(
-                            lyricsState = lyricsState,
-                            positionFlow = positionFlow,
-                            accent = themeAccent,
-                            trackAccent = accent,
-                            onExpand = {
-                                haptics.tick()
-                                isLyricsExpanded = true
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
+                            LyricsPreviewCard(
+                                lyricsState = lyricsState,
+                                positionFlow = positionFlow,
+                                accent = themeAccent,
+                                trackAccent = accent,
+                                onExpand = {
+                                    haptics.tick()
+                                    isLyricsExpanded = true
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
 
-                        Spacer(modifier = Modifier.height(26.dp))
+                            Spacer(modifier = Modifier.height(26.dp))
+                        } else {
+                            Spacer(modifier = Modifier.height(10.dp))
+                        }
                     }
                 }
             }
@@ -1665,6 +1670,7 @@ private fun ExpandedLyricsOverlay(
 private fun NowPlayingBottomDock(
     nextTrack: TrackEntity?,
     queueCount: Int,
+    showNextTrackPreview: Boolean = true,
     onOpenQueue: () -> Unit,
     onShareTrack: () -> Unit,
 ) {
@@ -1691,7 +1697,7 @@ private fun NowPlayingBottomDock(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (nextTrack != null) {
+            if (showNextTrackPreview && nextTrack != null) {
                 TrackCoverArtwork(
                     track = nextTrack,
                     modifier = Modifier.size(32.dp),
@@ -1707,7 +1713,7 @@ private fun NowPlayingBottomDock(
                 )
             }
             Text(
-                text = if (nextTrack != null) {
+                text = if (showNextTrackPreview && nextTrack != null) {
                     strings.nextInQueueLabel(nextTrack.title)
                 } else {
                     strings.queueButtonLabel(queueCount)

@@ -16,6 +16,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -38,20 +39,24 @@ import androidx.compose.ui.Modifier
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.compose.ui.draw.BlurredEdgeTreatment
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.example.data.local.TrackEntity
+import com.example.ui.cache.PlaylistVisualCache
+import com.example.ui.theme.resolveCoverImageData
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -151,14 +156,42 @@ fun FloatingCoverBackdrop(
         label = "coverMotionEnergy",
     )
 
-    val artworkKey = track.id to track.coverArtPath
-    val artworkSnapshot = remember(artworkKey) { track }
+    val context = LocalContext.current
+    val dataSaver = LocalDataSaverEnabled.current
+    val resolvedData = remember(track.coverArtPath, dataSaver) {
+        resolveCoverImageData(track.coverArtPath, dataSaver = dataSaver, useFallbackUrl = false)
+    }
+    val sourceKey = resolvedData?.toString()
+    var preBlurredBitmap by remember(sourceKey) {
+        mutableStateOf<ImageBitmap?>(
+            sourceKey?.let { PlaylistVisualCache.getBlurredBackdropFromRam(it) },
+        )
+    }
+    LaunchedEffect(sourceKey, resolvedData) {
+        if (sourceKey != null && resolvedData != null && preBlurredBitmap == null) {
+            preBlurredBitmap = PlaylistVisualCache.getOrLoadBlurredBackdrop(
+                context = context,
+                sourceKey = sourceKey,
+                data = resolvedData,
+            )
+        }
+    }
+
+    val fallbackGradient = remember(track.accentColorHex, track.secondaryColorHex) {
+        Brush.verticalGradient(
+            colors = listOf(
+                Color(track.accentColorHex).copy(alpha = 0.42f),
+                Color(track.secondaryColorHex).copy(alpha = 0.24f),
+                Color(0xFF0A090F),
+            ),
+        )
+    }
     val scrimBrush = remember {
         Brush.verticalGradient(
             colors = listOf(
                 Color.Black.copy(alpha = 0.18f),
                 Color.Black.copy(alpha = 0.26f),
-                Color.Black.copy(alpha = 0.48f),
+                Color.Black.copy(alpha = 0.50f),
             ),
         )
     }
@@ -166,52 +199,41 @@ fun FloatingCoverBackdrop(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(Color(0xFF0A090F)),
+            .background(Color(0xFF0A090F))
+            .background(fallbackGradient),
     ) {
         Crossfade(
-            targetState = artworkSnapshot,
-            animationSpec = tween(durationMillis = 450),
+            targetState = preBlurredBitmap,
+            animationSpec = tween(durationMillis = 360),
             label = "floatingCoverCrossfade",
-        ) { targetTrack ->
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer {
-                        if (batterySaver) {
-                            scaleX = 1.25f
-                            scaleY = 1.25f
-                            alpha = 0.28f
-                        } else {
-                            val ampX = size.width * 0.08f * motionEnergy
-                            val ampY = size.height * 0.08f * motionEnergy
-                            val driftX = sin(phase) * ampX + cos(phase * 2f) * (ampX * 0.35f)
-                            val driftY = cos(phase) * ampY + sin(phase * 2f) * (ampY * 0.35f)
-                            val scale = 1.48f + 0.09f * sin(phase) * motionEnergy
-                            scaleX = scale
-                            scaleY = scale
-                            translationX = driftX
-                            translationY = driftY
-                            rotationZ = sin(phase) * 4.0f * motionEnergy
-                            alpha = 0.40f
-                        }
-                    }
-                    .then(
-                        if (batterySaver) {
-                            Modifier
-                        } else {
-                            Modifier.blur(
-                                radius = 26.dp,
-                                edgeTreatment = BlurredEdgeTreatment.Rectangle,
-                            )
+        ) { targetBitmap ->
+            if (targetBitmap != null) {
+                Image(
+                    bitmap = targetBitmap,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    filterQuality = FilterQuality.Low,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            if (batterySaver) {
+                                scaleX = 1.25f
+                                scaleY = 1.25f
+                                alpha = 0.34f
+                            } else {
+                                val ampX = size.width * 0.08f * motionEnergy
+                                val ampY = size.height * 0.08f * motionEnergy
+                                val driftX = sin(phase) * ampX + cos(phase * 2f) * (ampX * 0.35f)
+                                val driftY = cos(phase) * ampY + sin(phase * 2f) * (ampY * 0.35f)
+                                val scale = 1.48f + 0.09f * sin(phase) * motionEnergy
+                                scaleX = scale
+                                scaleY = scale
+                                translationX = driftX
+                                translationY = driftY
+                                rotationZ = sin(phase) * 4.0f * motionEnergy
+                                alpha = 0.46f
+                            }
                         },
-                    ),
-            ) {
-                TrackCoverArtwork(
-                    track = targetTrack,
-                    cornerRadius = 0.dp,
-                    targetSizePx = 128,
-                    crossfade = true,
-                    modifier = Modifier.fillMaxSize(),
                 )
             }
         }

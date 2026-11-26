@@ -495,6 +495,7 @@ class AppStrings(
     val settingsAppearanceSection: String,
     val settingsLightThemeButton: String,
     val settingsDarkThemeButton: String,
+    val settingsAmoledThemeButton: String,
     val settingsDarkRecommendedHint: String,
     val settingsAccentColorTitle: String,
     val settingsCustomHueLabel: String,
@@ -779,6 +780,7 @@ private val RussianStrings = AppStrings(
     settingsAppearanceSection = "Тема и цвет акцента",
     settingsLightThemeButton = "Светлая тема",
     settingsDarkThemeButton = "Тёмная тема",
+    settingsAmoledThemeButton = "AMOLED",
     settingsDarkRecommendedHint = "(рекомендуется темная тема)",
     settingsAccentColorTitle = "Цвет темы под ваш вкус",
     settingsCustomHueLabel = "Оттенок",
@@ -822,13 +824,13 @@ private val RussianStrings = AppStrings(
     aboutAppDescription = "SoundLap — быстрый музыкальный плеер с потоковым поиском оригинальных треков, синхронизацией текста, режимом клипов, профилями друзей и облачной медиатекой.",
     appVersionLabel = "Версия",
     aboutBuildLabel = "Сборка",
-    aboutWhatsNewTitle = "Что нового в v3.4.3",
+    aboutWhatsNewTitle = "Что нового в v3.4.4",
     aboutWhatsNewItems = listOf(
-        "Возвращён бесшовный вид верхнего видеобаннера и исправлено его пропадание при смене экранов",
-        "Стабилизирована анимация разворачивания плеера и ускорено открытие окна и страниц артистов",
-        "Исправлен запуск треков из «Недавно прослушанные», убрано раздвоение звука и дубликаты треков",
-        "Треки сразу попадают в «Недавно прослушанные», а +1 прослушивание засчитывается через 40 секунд без перемотки",
-        "Устранено накопление лагов при долгом прослушивании; официальные клипы YouTube Music с переключением «Звук трека / Звук клипа»",
+        "Объёмная живая панель навигации со скользящим стеклянным индикатором и чисто чёрная тема AMOLED",
+        "Ускоренный запуск приложения и точный экран загрузки, ожидающий полной готовности всех элементов и обложек",
+        "Актуальная синхронизация времени прослушивания в разделе «Пользователи» с конвертацией минут в часы и дни",
+        "Тихая фоновая предзагрузка следующих треков, исправление автопаузы в фоне и удержание плеера в шторке",
+        "Лимит импорта плейлистов до 1500 треков, монохромная адаптивная иконка под перекрашивание системой и чистый режим клипов",
     ),
     aboutFeaturesTitle = "Ключевые возможности",
     aboutFeatureSearchTitle = "Точный поиск оригиналов",
@@ -1143,8 +1145,20 @@ private val RussianStrings = AppStrings(
         openHistoryHint = "Нажмите, чтобы посмотреть историю всех версий",
         versions = listOf(
             ChangelogVersionEntry(
-                version = "v3.4.3",
+                version = "v3.4.4",
                 badge = "Новое",
+                title = "SoundLap v3.4.4 — AMOLED, Быстрый старт, Импорт 1500 и Живая навигация",
+                items = listOf(
+                    "Объёмная живая нижняя панель без лишних подписей со скользящим стеклянным индикатором и тема AMOLED",
+                    "Ускорен старт приложения; экран загрузки завершается только после полной готовности элементов интерфейса и обложек",
+                    "Актуальная отправка времени прослушивания в раздел «Пользователи» и автоматическая конвертация минут в часы и дни",
+                    "Исправлена автопауза при переключении треков в фоне, исчезновение уведомления плеера и добавлена тихая предзагрузка",
+                    "Лимит импорта плейлистов увеличен до 1500 треков, убран предпросмотр в режиме клипа и обновлена монохромная иконка для системной перекраски",
+                ),
+            ),
+            ChangelogVersionEntry(
+                version = "v3.4.3",
+                badge = "Обновление",
                 title = "SoundLap v3.4.3 — Анимации, Обложки, Импорт 500 и Роли",
                 items = listOf(
                     "Фирменный логотип SoundLap по центру кольцевого экрана реальной загрузки",
@@ -1235,8 +1249,8 @@ private val RussianStrings = AppStrings(
         periodWeek = "Неделя",
         periodMonth = "Месяц",
         periodYear = "Год",
-        totalMinutesTitle = "Минут прослушано",
-        minutesUnitShort = { mins -> "$mins мин" },
+        totalMinutesTitle = "Время прослушивания",
+        minutesUnitShort = { mins -> formatListeningMinutesCompact(mins, dayUnit = "д", hourUnit = "ч", minUnit = "мин") },
         playsCountShort = { plays -> "$plays прослуш." },
         favoriteArtistTitle = "Любимый исполнитель",
         favoriteTrackTitle = "Любимый трек",
@@ -1460,6 +1474,7 @@ private val EnglishStrings = AppStrings(
     settingsAppearanceSection = "Theme & Accent Color",
     settingsLightThemeButton = "Light theme",
     settingsDarkThemeButton = "Dark theme",
+    settingsAmoledThemeButton = "AMOLED",
     settingsDarkRecommendedHint = "(dark theme recommended)",
     settingsAccentColorTitle = "Customize accent color",
     settingsCustomHueLabel = "Hue",
@@ -1503,13 +1518,13 @@ private val EnglishStrings = AppStrings(
     aboutAppDescription = "SoundLap is a responsive music player with accurate original track matching, synced lyrics, in-player music videos, friends by @username, and cloud library sync.",
     appVersionLabel = "Version",
     aboutBuildLabel = "Build",
-    aboutWhatsNewTitle = "What's new in v3.4.3",
+    aboutWhatsNewTitle = "What's new in v3.4.4",
     aboutWhatsNewItems = listOf(
-        "Restored the seamless top header video banner and fixed it disappearing after switching screens",
-        "Stabilized player expand/collapse morphing and smoothed out opening the artist picker and artist profiles",
-        "Fixed playback from Recently played, eliminated track audio doubling, and deduplicated Home & queue items",
-        "Tracks enter Recently played right away while play counts (+1) require 40 seconds of continuous listening without seeking ahead",
-        "Eliminated long-session lag via batched stats & bigger audio buffers; official YouTube Music clips with Track / Clip audio toggle",
+        "Lively dimensional navigation bar with a gliding glass pill indicator plus a pure-black AMOLED theme",
+        "Faster app launch and an accurate startup loader that waits until every UI section and cover is ready",
+        "Live listening time sync in the Users inspector with automatic conversion from minutes into hours and days",
+        "Silent background track prefetching, fixed background auto-pause on track switch, and persistent media notification",
+        "Up to 1500-track playlist import, distraction-free clip playback without track previews, and monochrome themed icon support",
     ),
     aboutFeaturesTitle = "Key capabilities",
     aboutFeatureSearchTitle = "Accurate original matching",
@@ -1824,8 +1839,20 @@ private val EnglishStrings = AppStrings(
         openHistoryHint = "Tap to view full release history",
         versions = listOf(
             ChangelogVersionEntry(
-                version = "v3.4.3",
+                version = "v3.4.4",
                 badge = "Latest",
+                title = "SoundLap v3.4.4 — AMOLED, Faster Launch, 1500-Track Import & Tactile Nav",
+                items = listOf(
+                    "Lively dimensional icon-only navigation bar with a gliding liquid glass indicator and pure-black AMOLED theme",
+                    "Faster cold start; startup loading screen completes only once all Home UI elements and covers are loaded",
+                    "Up-to-date listening time synced to the Users section with automatic minutes → hours → days formatting",
+                    "Fixed background auto-pause on track advance, persistent notification shade player, and gentle silent prefetching",
+                    "Playlist import limit raised to 1500 tracks, cleaner clip playback without previews, and monochrome themed icon",
+                ),
+            ),
+            ChangelogVersionEntry(
+                version = "v3.4.3",
+                badge = "Update",
                 title = "SoundLap v3.4.3 — Expressive Motion, Covers, 500-Track Import & Roles",
                 items = listOf(
                     "Centered SoundLap brand logo inside the circular real-progress startup loader",
@@ -1914,8 +1941,8 @@ private val EnglishStrings = AppStrings(
         periodWeek = "Week",
         periodMonth = "Month",
         periodYear = "Year",
-        totalMinutesTitle = "Minutes listened",
-        minutesUnitShort = { mins -> "$mins min" },
+        totalMinutesTitle = "Listening time",
+        minutesUnitShort = { mins -> formatListeningMinutesCompact(mins, dayUnit = "d", hourUnit = "h", minUnit = "min") },
         playsCountShort = { plays -> "$plays plays" },
         favoriteArtistTitle = "Favorite artist",
         favoriteTrackTitle = "Favorite track",
@@ -2139,6 +2166,7 @@ private val ItalianStrings = AppStrings(
     settingsAppearanceSection = "Tema e colore principale",
     settingsLightThemeButton = "Tema chiaro",
     settingsDarkThemeButton = "Tema scuro",
+    settingsAmoledThemeButton = "AMOLED",
     settingsDarkRecommendedHint = "(tema scuro consigliato)",
     settingsAccentColorTitle = "Personalizza il colore del tema",
     settingsCustomHueLabel = "Tonalità",
@@ -2182,13 +2210,13 @@ private val ItalianStrings = AppStrings(
     aboutAppDescription = "SoundLap è un lettore musicale reattivo con ricerca precisa delle versioni originali, testi sincronizzati, video musicali integrati, amici con @username e sincronizzazione cloud.",
     appVersionLabel = "Versione",
     aboutBuildLabel = "Build",
-    aboutWhatsNewTitle = "Novità nella v3.4.3",
+    aboutWhatsNewTitle = "Novità nella v3.4.4",
     aboutWhatsNewItems = listOf(
-        "Ripristinato l'aspetto continuo del banner video superiore evitando la scomparsa al cambio schermata",
-        "Stabilizzata l'animazione di apertura del player e velocizzata l'apertura dell'elenco e dei profili artisti",
-        "Corretto l'avvio dei brani da Ascoltati di recente, eliminato l'audio doppio e i duplicati nella Home",
-        "Aggiunta immediata in Ascoltati di recente e conteggio ascolti (+1) solo dopo 40 secondi naturali senza avanzamento rapido",
-        "Eliminati i rallentamenti prolungati con statistiche a batch e buffer potenziati; clip YouTube Music con selettore Audio brano / Audio video",
+        "Barra di navigazione tridimensionale e dinamica con indicatore scorrevole e nuovo tema AMOLED nero puro",
+        "Avvio più rapido e schermata di caricamento precisa che attende il caricamento completo di UI e copertine",
+        "Statistiche di ascolto aggiornate nella sezione Utenti con conversione automatica di minuti in ore e giorni",
+        "Precaricamento silenzioso in background, fix pausa automatica in background e notifica del player sempre visibile",
+        "Importazione playlist fino a 1500 brani, riproduzione clip pulita senza anteprime e icona monocromatica adattiva",
     ),
     aboutFeaturesTitle = "Funzionalità principali",
     aboutFeatureSearchTitle = "Ricerca brani originali",
@@ -2503,8 +2531,20 @@ private val ItalianStrings = AppStrings(
         openHistoryHint = "Tocca per leggere la cronologia completa",
         versions = listOf(
             ChangelogVersionEntry(
-                version = "v3.4.3",
+                version = "v3.4.4",
                 badge = "Nuovo",
+                title = "SoundLap v3.4.4 — AMOLED, Avvio Rapido, Import 1500 e Navigazione Viva",
+                items = listOf(
+                    "Barra di navigazione tridimensionale senza etichette con indicatore fluido e tema nero AMOLED",
+                    "Avvio più veloce; la schermata di caricamento termina solo quando tutti gli elementi dell'interfaccia sono pronti",
+                    "Tempo di ascolto aggiornato nella sezione Utenti con conversione da minuti a ore e giorni",
+                    "Corretta la pausa automatica in background, notifica player stabile e precaricamento silenzioso",
+                    "Limite importazione playlist a 1500 brani, clip senza anteprime e icona monocromatica per temi di sistema",
+                ),
+            ),
+            ChangelogVersionEntry(
+                version = "v3.4.3",
+                badge = "Aggiornamento",
                 title = "SoundLap v3.4.3 — Animazioni, Copertine, Import 500 e Ruoli",
                 items = listOf(
                     "Logo SoundLap al centro dell'indicatore circolare della schermata di avvio",
@@ -2593,8 +2633,8 @@ private val ItalianStrings = AppStrings(
         periodWeek = "Settimana",
         periodMonth = "Mese",
         periodYear = "Anno",
-        totalMinutesTitle = "Minuti ascoltati",
-        minutesUnitShort = { mins -> "$mins min" },
+        totalMinutesTitle = "Tempo di ascolto",
+        minutesUnitShort = { mins -> formatListeningMinutesCompact(mins, dayUnit = "g", hourUnit = "h", minUnit = "min") },
         playsCountShort = { plays -> "$plays riprod." },
         favoriteArtistTitle = "Artista preferito",
         favoriteTrackTitle = "Brano preferito",
@@ -2747,6 +2787,34 @@ fun filterDisplayLabel(canonicalKey: String, strings: AppStrings): String = when
     "Инди" -> strings.filterIndie
     "Мои треки" -> strings.filterMyTracks
     else -> canonicalKey
+}
+
+fun formatListeningMinutesCompact(
+    totalMinutes: Int,
+    dayUnit: String,
+    hourUnit: String,
+    minUnit: String,
+): String {
+    val safeMins = totalMinutes.coerceAtLeast(0)
+    if (safeMins < 60) {
+        return "$safeMins $minUnit"
+    }
+    val totalHours = safeMins / 60
+    val remMins = safeMins % 60
+    if (totalHours < 24) {
+        return if (remMins == 0) {
+            "$totalHours $hourUnit"
+        } else {
+            "$totalHours $hourUnit $remMins $minUnit"
+        }
+    }
+    val days = totalHours / 24
+    val remHours = totalHours % 24
+    return when {
+        remHours > 0 -> "$days $dayUnit $remHours $hourUnit"
+        remMins > 0 -> "$days $dayUnit $remMins $minUnit"
+        else -> "$days $dayUnit"
+    }
 }
 
 val LocalAppStrings = staticCompositionLocalOf { RussianStrings }

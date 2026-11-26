@@ -1,9 +1,11 @@
 package com.example
 
 import android.app.Application
+import android.content.ComponentCallbacks2
 import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.disk.DiskCache
+import coil.imageLoader
 import coil.memory.MemoryCache
 import com.example.audio.AudioCacheManager
 import com.example.data.local.SoundLapaDatabase
@@ -12,6 +14,8 @@ import com.example.data.remote.AudiusRepository
 import com.example.data.remote.FullStreamResolver
 import com.example.data.remote.PlaylistImporter
 import com.example.player.PlaybackController
+import com.example.ui.cache.PlaylistVisualCache
+import com.example.ui.components.NavBarGlassSpriteCache
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -33,7 +37,7 @@ class SoundLapaApplication : Application(), ImageLoaderFactory {
         return ImageLoader.Builder(this)
             .memoryCache {
                 MemoryCache.Builder(this)
-                    .maxSizePercent(0.28)
+                    .maxSizePercent(0.22)
                     .build()
             }
             .diskCache {
@@ -48,6 +52,17 @@ class SoundLapaApplication : Application(), ImageLoaderFactory {
             .build()
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            PlaylistVisualCache.trimMemory(level)
+            NavBarGlassSpriteCache.clear()
+        }
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            runCatching { imageLoader.memoryCache?.clear() }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         val initialSettings = preferences.currentSettings()
@@ -55,6 +70,7 @@ class SoundLapaApplication : Application(), ImageLoaderFactory {
         FullStreamResolver.isBatterySaverEnabled = initialSettings.batterySaverEnabled
         FullStreamResolver.configureHttpCache(cacheDir)
         FullStreamResolver.warmUpAsync()
+        PlaylistVisualCache.warmDiskIndexAsync(this, appScope)
         appScope.launch(Dispatchers.IO) {
             audioCacheManager.purgeLegacyStarterTracks()
         }

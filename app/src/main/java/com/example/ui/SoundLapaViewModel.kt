@@ -11,6 +11,7 @@ import com.example.SoundLapaApplication
 import com.example.audio.AutoSyncResult
 import com.example.audio.ImportPreviewMetadata
 import com.example.audio.RecommendationEngine
+import com.example.data.local.AppThemeMode
 import com.example.data.local.ArtistSubscriptionEntity
 import com.example.data.local.AudioFocusMode
 import com.example.data.local.ExplicitContentDetector
@@ -67,6 +68,7 @@ import com.example.ui.auth.provisionDeveloperBiometricKey
 import com.example.ui.auth.revokeDeveloperBiometricKey
 import com.example.ui.components.bitmapToWebpDataUrl
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -77,8 +79,10 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.distinctUntilChangedBy
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -499,6 +503,13 @@ class SoundLapaViewModel(
     val isLocalLibraryHydrated: StateFlow<Boolean> = _isLocalLibraryHydrated.asStateFlow()
     private val _isInitialFeedSettled = MutableStateFlow(false)
     val isInitialFeedSettled: StateFlow<Boolean> = _isInitialFeedSettled.asStateFlow()
+    private val _isProfileHydrated = MutableStateFlow(isGuestMode || cloudRepository == null || cloudUserId.isNullOrBlank())
+    val isProfileHydrated: StateFlow<Boolean> = _isProfileHydrated.asStateFlow()
+    private val _isStartupUiUnlocked = MutableStateFlow(false)
+
+    fun markStartupUiUnlocked() {
+        _isStartupUiUnlocked.value = true
+    }
     private var statsBackupJob: Job? = null
     private var explicitPrewarmJob: Job? = null
     private val checkedLocalExplicitIds = java.util.Collections.newSetFromMap(
@@ -624,6 +635,9 @@ class SoundLapaViewModel(
         val appLanguage: String,
     )
 
+    private val firstRecommendationEmission = java.util.concurrent.atomic.AtomicBoolean(true)
+
+    @OptIn(FlowPreview::class)
     private val recommendationsFlow = combine(
         dao.observeAllTracks().distinctUntilChanged(),
         preferences.settings
@@ -644,6 +658,10 @@ class SoundLapaViewModel(
                 )
             },
     ) { tracks, signal ->
+        tracks to signal
+    }
+        .debounce { if (firstRecommendationEmission.compareAndSet(true, false)) 0L else 350L }
+        .map { (tracks, signal) ->
         val (listeningHistory, listeningEvents, searchHistory, appLanguage) = signal
         val persistedById = tracks.associateBy { it.id }
         val recentTracks = listeningHistory
@@ -937,7 +955,7 @@ class SoundLapaViewModel(
             offlineDialogTrackTitle = utility.offlineDialogTrackTitle,
             explicitTrackIds = settings.explicitTrackIds,
         )
-    }.stateIn(
+    }.flowOn(Dispatchers.Default).stateIn(
         scope = viewModelScope,
         started = SharingStarted.Eagerly,
         initialValue = MainUiState(settings = preferences.currentSettings()),
@@ -1177,9 +1195,6 @@ class SoundLapaViewModel(
                     if (!_isLocalLibraryHydrated.value) {
                         _isLocalLibraryHydrated.value = true
                     }
-                    if (!_isInitialFeedSettled.value && tracks.size >= 4) {
-                        _isInitialFeedSettled.value = true
-                    }
                     val uncheckedTracks = tracks.filter { checkedLocalExplicitIds.add(it.id) }
                     if (uncheckedTracks.isNotEmpty()) {
                         val detectedExplicit = kotlinx.coroutines.withContext(Dispatchers.Default) {
@@ -1190,18 +1205,29 @@ class SoundLapaViewModel(
                         }
                     }
                     if (!preferences.currentSettings().dataSaverEnabled && networkObserver.refresh()) {
-                        prewarmExplicitBadges(tracks.take(14))
+                        viewModelScope.launch {
+                            _isStartupUiUnlocked.first { it }
+                            delay(500L)
+                            prewarmExplicitBadges(tracks.take(14))
+                        }
                     }
                     if (!initialPrefetchDone && tracks.isNotEmpty() && !preferences.currentSettings().dataSaverEnabled) {
                         initialPrefetchDone = true
-                        if (networkObserver.refresh()) {
-                            val lastId = preferences.currentSettings().lastPlayedTrackId
-                            val priorityTracks = buildList {
-                                tracks.find { it.id == lastId }?.let { add(it) }
-                                tracks.filterNot { it.id == lastId }.take(3).forEach { add(it) }
+                        viewModelScope.launch {
+                            _isStartupUiUnlocked.first { it }
+                            delay(900L)
+                            if (!isGuestMode && !cloudUserId.isNullOrBlank()) {
+                                scheduleCloudMetricsSync()
                             }
-                            FullStreamResolver.prefetchTracks(priorityTracks, dao)
-                            AudioPrefetchCache.prefetchUpcomingTracks(app, priorityTracks.take(3), dao)
+                            if (networkObserver.refresh()) {
+                                val lastId = preferences.currentSettings().lastPlayedTrackId
+                                val priorityTracks = buildList {
+                                    tracks.find { it.id == lastId }?.let { add(it) }
+                                    tracks.filterNot { it.id == lastId }.take(3).forEach { add(it) }
+                                }
+                                FullStreamResolver.prefetchTracks(priorityTracks, dao)
+                                AudioPrefetchCache.prefetchUpcomingTracks(app, priorityTracks.take(3), dao)
+                            }
                         }
                     }
                 }
@@ -1225,15 +1251,21 @@ class SoundLapaViewModel(
                     initializedStatsBackup = true
                 }
         }
-        // Automatically sync search history & listening activity deltas to cloud
+        // Automatically sync search history & listening activity (duration + plays) deltas to cloud
         if (!isGuestMode && cloudRepository != null && !cloudUserId.isNullOrBlank()) {
             viewModelScope.launch {
                 var initializedActivity = false
                 preferences.settings
-                    .map { it.searchHistory to it.listeningEvents.size }
+                    .map { s ->
+                        Triple(
+                            s.searchHistory,
+                            s.listeningEvents.sumOf { it.listenedMs },
+                            s.listeningEvents.sumOf { it.playCount },
+                        )
+                    }
                     .distinctUntilChanged()
-                    .collect {
-                        if (initializedActivity) {
+                    .collect { (_, totalMs, totalPlays) ->
+                        if (initializedActivity || totalMs > 0L || totalPlays > 0) {
                             scheduleCloudActivitySync()
                         }
                         initializedActivity = true
@@ -1322,35 +1354,54 @@ class SoundLapaViewModel(
                 }
                 preferences.setLastCloudUserId(cloudUserId)
                 // Always sync profile + settings + guest data on first login or transition from guest
-                if (!preferences.hasCompletedInitialCloudSync(cloudUserId) || isAccountSwitch || wasGuest) {
-                    syncCloudLibraryNow()
-                } else {
-                    val profileResult = cloudRepository.getUserProfile()
-                    profileResult.getOrNull()?.let { profile ->
-                        applyLoadedCloudProfileAndSettings(profile)
+                try {
+                    if (!preferences.hasCompletedInitialCloudSync(cloudUserId) || isAccountSwitch || wasGuest) {
+                        syncCloudLibraryNow()
+                    } else {
+                        val profileResult = cloudRepository.getUserProfile()
+                        profileResult.getOrNull()?.let { profile ->
+                            val remoteMs = profile.parsedListeningEvents().sumOf { it.listenedMs }
+                            applyLoadedCloudProfileAndSettings(profile)
+                            val mergedLocalMs = preferences.currentSettings().listeningEvents.sumOf { it.listenedMs }
+                            if (mergedLocalMs > remoteMs) {
+                                scheduleCloudActivitySync()
+                            }
+                        }
+                        _isProfileHydrated.value = true
+                        viewModelScope.launch {
+                            _isStartupUiUnlocked.first { it }
+                            syncArtistSubscriptionsWithCloud(cloudRepository)
+                        }
+                        viewModelScope.launch {
+                            _isStartupUiUnlocked.first { it }
+                            loadFriends()
+                        }
+                        viewModelScope.launch {
+                            _isStartupUiUnlocked.first { it }
+                            flushPendingBugReportsToCloud()
+                        }
+                        val (savedCount, playlistsCount) = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                            val allTracks = dao.getAllTracksOnce()
+                            val playlists = dao.getAllPlaylistsOnce()
+                            val refs = dao.getAllPlaylistRefsOnce()
+                            val referencedIds = refs.mapTo(HashSet()) { it.trackId }
+                            val count = allTracks.count { it.isLiked || it.isUserUpload || it.id in referencedIds }
+                            count to playlists.size
+                        }
+                        _cloudSyncState.update {
+                            it.copy(
+                                userId = cloudUserId,
+                                isVerifiedDeveloper = cloudRepository.isCurrentUserVerifiedDeveloper() ||
+                                    isVerifiedDeveloperAccount(cloudUserId, it.email),
+                                isVerifiedModerator = cloudRepository.isCurrentUserVerifiedModerator() ||
+                                    isVerifiedModeratorUid(cloudUserId),
+                                syncedTracksCount = savedCount,
+                                syncedPlaylistsCount = playlistsCount,
+                            )
+                        }
                     }
-                    syncArtistSubscriptionsWithCloud(cloudRepository)
-                    loadFriends()
-                    flushPendingBugReportsToCloud()
-                    val (savedCount, playlistsCount) = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                        val allTracks = dao.getAllTracksOnce()
-                        val playlists = dao.getAllPlaylistsOnce()
-                        val refs = dao.getAllPlaylistRefsOnce()
-                        val referencedIds = refs.mapTo(HashSet()) { it.trackId }
-                        val count = allTracks.count { it.isLiked || it.isUserUpload || it.id in referencedIds }
-                        count to playlists.size
-                    }
-                    _cloudSyncState.update {
-                        it.copy(
-                            userId = cloudUserId,
-                            isVerifiedDeveloper = cloudRepository.isCurrentUserVerifiedDeveloper() ||
-                                isVerifiedDeveloperAccount(cloudUserId, it.email),
-                            isVerifiedModerator = cloudRepository.isCurrentUserVerifiedModerator() ||
-                                isVerifiedModeratorUid(cloudUserId),
-                            syncedTracksCount = savedCount,
-                            syncedPlaylistsCount = playlistsCount,
-                        )
-                    }
+                } finally {
+                    _isProfileHydrated.value = true
                 }
             }
         }
@@ -1359,10 +1410,17 @@ class SoundLapaViewModel(
                 dao.getTrackCount() to preferences.currentSettings().lastTrendingRefreshMs
             }
             val twelveHoursMs = 12L * 3600_000L
-            if (existingCount >= 6) {
-                _isInitialFeedSettled.value = true
-            }
-            if (existingCount >= 18 && System.currentTimeMillis() - lastRefreshMs < twelveHoursMs) {
+            val hasFreshRichCache = existingCount >= 18 &&
+                (System.currentTimeMillis() - lastRefreshMs < twelveHoursMs)
+            if (hasFreshRichCache) {
+                // Wait briefly for tracksAndFiltersFlow to emit populated Home sections before unlocking startup
+                kotlinx.coroutines.withTimeoutOrNull(1800L) {
+                    homeUiState.first { home ->
+                        home.quickPickRows.isNotEmpty() &&
+                            home.recommendedTracks.isNotEmpty() &&
+                            home.trendingCarousel.isNotEmpty()
+                    }
+                }
                 _isInitialFeedSettled.value = true
                 return@launch
             }
@@ -1370,15 +1428,12 @@ class SoundLapaViewModel(
                 _isInitialFeedSettled.value = true
                 return@launch
             }
-            if (existingCount >= 6) {
-                delay(1500L)
-                refreshAudiusTrending()
-            } else {
-                try {
-                    fetchTrendingTracksBlocking()
-                } finally {
-                    _isInitialFeedSettled.value = true
-                }
+            // Online with empty, sparse, or stale cache: fetch trending immediately with zero artificial delay
+            // so startup waits for real populated Quick Picks + Recommendations + Trending sections.
+            try {
+                fetchTrendingTracksBlocking()
+            } finally {
+                _isInitialFeedSettled.value = true
             }
         }
     }
@@ -1721,6 +1776,7 @@ class SoundLapaViewModel(
                 updatedAtMs = cloudSettings.updatedAtMs,
                 batterySaverEnabled = cloudSettings.batterySaverEnabled,
                 audioFocusMode = cloudSettings.audioFocusMode,
+                themeMode = cloudSettings.themeMode,
             )
         }
     }
@@ -2310,10 +2366,26 @@ class SoundLapaViewModel(
     fun refreshDeveloperUsers() {
         val repo = cloudRepository ?: return
         if (!_developerModeState.value.isUnlocked) return
-        if (isGuestMode || cloudUserId.isNullOrBlank()) return
+        val uid = cloudUserId?.takeIf { it.isNotBlank() } ?: return
+        if (isGuestMode) return
         devUsersJob?.cancel()
         devUsersJob = viewModelScope.launch {
             _developerModeState.update { it.copy(isLoadingUsers = true, usersErrorMessage = null) }
+            runCatching { playbackController.flushPendingListeningNow() }
+            val currentSettings = preferences.currentSettings()
+            runCatching {
+                repo.syncSearchHistoryAndListeningStats(
+                    searchHistory = currentSettings.searchHistory,
+                    listeningEvents = currentSettings.listeningEvents,
+                )
+            }
+            runCatching {
+                repo.syncCloudMetricsFromLocal(
+                    dao = dao,
+                    profileSnapshot = buildCurrentCloudProfileSnapshot(uid),
+                    friendsCount = _socialState.value.friends.size,
+                )
+            }
             val result = repo.fetchDeveloperAllUsersOverview()
             _developerModeState.update { state ->
                 result.fold(
@@ -2338,7 +2410,8 @@ class SoundLapaViewModel(
     fun inspectDeveloperUser(targetUid: String) {
         val repo = cloudRepository ?: return
         if (!_developerModeState.value.isUnlocked) return
-        if (isGuestMode || cloudUserId.isNullOrBlank()) return
+        val uid = cloudUserId?.takeIf { it.isNotBlank() } ?: return
+        if (isGuestMode) return
         devUserDetailsJob?.cancel()
         val cachedOverview = _developerModeState.value.users.find { it.userId == targetUid }
         devUserDetailsJob = viewModelScope.launch {
@@ -2349,6 +2422,23 @@ class SoundLapaViewModel(
                         DeveloperUserFullDetails(overview = it)
                     },
                 )
+            }
+            if (targetUid == uid) {
+                runCatching { playbackController.flushPendingListeningNow() }
+                val currentSettings = preferences.currentSettings()
+                runCatching {
+                    repo.syncSearchHistoryAndListeningStats(
+                        searchHistory = currentSettings.searchHistory,
+                        listeningEvents = currentSettings.listeningEvents,
+                    )
+                }
+                runCatching {
+                    repo.syncCloudMetricsFromLocal(
+                        dao = dao,
+                        profileSnapshot = buildCurrentCloudProfileSnapshot(uid),
+                        friendsCount = _socialState.value.friends.size,
+                    )
+                }
             }
             val result = repo.fetchDeveloperUserDetails(targetUid)
             _developerModeState.update { state ->
@@ -2583,7 +2673,9 @@ class SoundLapaViewModel(
         val effectiveIsPlaying = playback.isPlaying && resolvedTrackId != null
         val effectiveOnline = isOnline || effectiveIsPlaying
 
-        val key = "$effectiveOnline|$effectiveIsPlaying|$resolvedTrackId|$resolvedTitle"
+        val currentListeningEvents = preferences.currentSettings().listeningEvents
+        val totalListenedBucket = currentListeningEvents.sumOf { it.listenedMs } / 10_000L
+        val key = "$effectiveOnline|$effectiveIsPlaying|$resolvedTrackId|$resolvedTitle|$totalListenedBucket"
         if (!force && key == lastPublishedPresenceKey) return
         lastPublishedPresenceKey = key
 
@@ -2596,6 +2688,7 @@ class SoundLapaViewModel(
                 trackArtist = resolvedArtist,
                 trackCoverUrl = resolvedCover,
                 isPlaying = effectiveIsPlaying,
+                listeningEvents = currentListeningEvents,
             )
         }
         if (uid.isBlank()) return
@@ -2610,8 +2703,15 @@ class SoundLapaViewModel(
 
             if (!isGuestMode && repo != null && !uid.isNullOrBlank()) {
                 // Ensure current user's snapshot is recorded in /cloud_metrics first
+                runCatching { playbackController.flushPendingListeningNow() }
                 val profile = buildCurrentCloudProfileSnapshot(uid)
-                runCatching { repo.syncCloudMetricsFromLocal(dao, profile) }
+                runCatching {
+                    repo.syncCloudMetricsFromLocal(
+                        dao = dao,
+                        profileSnapshot = profile,
+                        friendsCount = _socialState.value.friends.size,
+                    )
+                }
                 stats = repo.fetchDeveloperCloudStorageStats().getOrNull()
             }
 
@@ -2674,6 +2774,7 @@ class SoundLapaViewModel(
                 ),
             )
         }
+        val subscriptionsCount = runCatching { dao.observeArtistSubscriptions().first().size }.getOrDefault(0)
         val userBytes = if (isGuestMode) {
             0L
         } else {
@@ -2682,6 +2783,8 @@ class SoundLapaViewModel(
                 tracks = personalTracks,
                 playlists = cloudPlaylists,
                 playlistItemsCount = refs.size,
+                friendsCount = _socialState.value.friends.size,
+                subscriptionsCount = subscriptionsCount,
             )
         }
         return CloudStorageStats(
@@ -2826,8 +2929,11 @@ class SoundLapaViewModel(
         viewModelScope.launch {
             val stats = kotlinx.coroutines.withContext(Dispatchers.IO) {
                 val prefetch = AudioPrefetchCache.inspectStats(app)
-                val imageDir = java.io.File(app.cacheDir, "image_cache")
-                val imageBytes = computeDirBytes(imageDir)
+                val coilImageDir = java.io.File(app.cacheDir, "coil_image_cache")
+                val legacyImageDir = java.io.File(app.cacheDir, "image_cache")
+                val imageBytes = computeDirBytes(coilImageDir) +
+                    computeDirBytes(legacyImageDir) +
+                    com.example.ui.cache.PlaylistVisualCache.diskUsageBytes(app)
                 val dbFile = app.getDatabasePath("soundlapa.db")
                 val roomBytes = listOf(
                     dbFile,
@@ -2882,10 +2988,17 @@ class SoundLapaViewModel(
         viewModelScope.launch {
             _developerModeState.update { it.copy(isClearingLocalCache = true, localCacheMessage = null) }
             val freed = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                val imageDir = java.io.File(app.cacheDir, "image_cache")
-                val before = computeDirBytes(imageDir)
-                runCatching { imageDir.deleteRecursively() }
-                before
+                val coilImageDir = java.io.File(app.cacheDir, "coil_image_cache")
+                val legacyImageDir = java.io.File(app.cacheDir, "image_cache")
+                val before = computeDirBytes(coilImageDir) + computeDirBytes(legacyImageDir)
+                runCatching {
+                    coil.Coil.imageLoader(app).diskCache?.clear()
+                    coil.Coil.imageLoader(app).memoryCache?.clear()
+                }
+                runCatching { coilImageDir.deleteRecursively() }
+                runCatching { legacyImageDir.deleteRecursively() }
+                val freedVisual = com.example.ui.cache.PlaylistVisualCache.clearAll(app)
+                before + freedVisual
             }
             refreshCacheSize()
             refreshLocalCacheStats()
@@ -2943,7 +3056,11 @@ class SoundLapaViewModel(
         metricsSyncJob?.cancel()
         metricsSyncJob = app.appScope.launch(NonCancellable) {
             delay(1200L)
-            repo.syncCloudMetricsFromLocal(dao, buildCurrentCloudProfileSnapshot(uid))
+            repo.syncCloudMetricsFromLocal(
+                dao = dao,
+                profileSnapshot = buildCurrentCloudProfileSnapshot(uid),
+                friendsCount = _socialState.value.friends.size,
+            )
         }
     }
 
@@ -2959,6 +3076,7 @@ class SoundLapaViewModel(
                 searchHistory = s.searchHistory,
                 listeningEvents = s.listeningEvents,
             )
+            scheduleCloudMetricsSync()
         }
     }
 
@@ -2967,11 +3085,13 @@ class SoundLapaViewModel(
         val uid = cloudUserId?.takeIf { it.isNotBlank() } ?: return
         if (isGuestMode) return
         viewModelScope.launch {
+            runCatching { playbackController.flushPendingListeningNow() }
             val s = preferences.currentSettings()
             repo.syncSearchHistoryAndListeningStats(
                 searchHistory = s.searchHistory,
                 listeningEvents = s.listeningEvents,
             )
+            scheduleCloudMetricsSync()
         }
     }
 
@@ -3076,7 +3196,7 @@ class SoundLapaViewModel(
         contextTitle: String? = null,
     ) {
         _waveSessionActive.value = false
-        val online = networkObserver.refresh()
+        val online = networkObserver.isOnline.value
         if (!online && !isTrackPlayableOffline(track)) {
             _offlineDialogTrackTitle.value = track.title
             _showOfflineDialog.value = true
@@ -3106,6 +3226,7 @@ class SoundLapaViewModel(
                     track.sourceUri?.startsWith("http") == true
                 ) {
                     audiusRepository.cacheTrackAudioIfNeeded(track)
+                    delay(1200L)
                     refreshCacheSize()
                 }
             }
@@ -3671,6 +3792,13 @@ class SoundLapaViewModel(
     fun setAutoCacheOnPlay(enabled: Boolean) {
         app.appScope.launch(NonCancellable) {
             preferences.setAutoCacheOnPlay(enabled)
+            scheduleCloudSettingsSync()
+        }
+    }
+
+    fun setThemeMode(mode: AppThemeMode) {
+        app.appScope.launch(NonCancellable) {
+            preferences.setThemeMode(mode)
             scheduleCloudSettingsSync()
         }
     }

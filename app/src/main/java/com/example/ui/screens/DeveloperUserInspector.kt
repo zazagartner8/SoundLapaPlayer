@@ -1172,7 +1172,13 @@ internal fun DeveloperUserDetailOverlay(
                                             verticalArrangement = Arrangement.spacedBy(6.dp),
                                         ) {
                                             UserStatBadge(label = "Lang: ${s.appLanguage.uppercase()}")
-                                            UserStatBadge(label = if (s.darkLiquidGlass) "Dark Glass" else "Light Glass")
+                                            UserStatBadge(
+                                                label = when (s.resolvedThemeMode()) {
+                                                    "AMOLED" -> "AMOLED"
+                                                    "LIGHT" -> "Light Glass"
+                                                    else -> "Dark Glass"
+                                                },
+                                            )
                                             UserStatBadge(label = "AudioFocus: ${s.audioFocusMode}")
                                             if (s.dataSaverEnabled) UserStatBadge(label = "Data Saver")
                                             if (s.batterySaverEnabled) UserStatBadge(label = "Battery Saver")

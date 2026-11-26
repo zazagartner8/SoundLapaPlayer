@@ -595,8 +595,8 @@ class RecommendationAndImporterTest {
     }
 
     @Test
-    fun playlistImportLimitIs500AndLongCoverUrlsSurviveCloudSanitization() {
-        assertEquals(500, PlaylistImporter.MAX_IMPORT_TRACKS)
+    fun playlistImportLimitIs1500AndLongCoverUrlsSurviveCloudSanitization() {
+        assertEquals(1500, PlaylistImporter.MAX_IMPORT_TRACKS)
         val longCoverUrl = "https://mosaic.scdn.co/640/" + "a".repeat(420)
         val localPlaylist = com.example.data.local.PlaylistEntity(
             id = "pl_long_cover",

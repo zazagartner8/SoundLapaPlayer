@@ -30,7 +30,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
@@ -161,6 +163,15 @@ class PlaybackController(
     private var isClipAudioMuted: Boolean = false
     private val playCountTracker = PlayCountSessionTracker()
 
+    private var controllerQueueIds: List<String> = emptyList()
+    private var queueBuildJob: Job? = null
+    private var queueBuildGeneration: Int = 0
+
+    @Volatile
+    private var activeListeningTrackId: String? = null
+    @Volatile
+    private var pendingListeningMs: Long = 0L
+
     private val _playbackState = MutableStateFlow(PlaybackUiState())
     val playbackState: StateFlow<PlaybackUiState> = _playbackState.asStateFlow()
 
@@ -270,14 +281,35 @@ class PlaybackController(
         SoundLapaPlaybackService.onActiveDeckSwapped = null
         pendingPlayRequest = null
         pendingTogglePlay = false
+        queueBuildJob?.cancel()
+        queueBuildJob = null
         errorRecoveryJob?.cancel()
         errorRecoveryJob = null
         SoundLapaPlaybackService.stopActiveCrossfade(restorePrimaryVolume = true)
         positionTickerJob?.cancel()
         positionTickerJob = null
+        controllerQueueIds = emptyList()
         controllerFuture?.let { MediaController.releaseFuture(it) }
         controllerFuture = null
         mediaController = null
+    }
+
+    /**
+     * Immediately flushes any buffered in-memory listening seconds (even below the 10s periodic
+     * threshold) so profile stats & Developer Users analytics reflect live listening time right away.
+     */
+    suspend fun flushPendingListeningNow() {
+        val trackId = activeListeningTrackId ?: _playbackState.value.currentTrackId ?: return
+        val delta = pendingListeningMs
+        if (delta < 1_000L) return
+        pendingListeningMs = 0L
+        val trackObj = knownTracksById[trackId]
+            ?: _queueTracks.value.find { it.id == trackId }
+            ?: cachedQueue.find { it.id == trackId }
+            ?: return
+        withContext(Dispatchers.IO) {
+            preferences.recordListeningProgress(trackObj, delta)
+        }
     }
 
     fun updateAvailableTracks(tracks: List<TrackEntity>) {
@@ -308,21 +340,61 @@ class PlaybackController(
 
     private fun syncQueueOrderFromController(controller: MediaController) {
         val count = controller.mediaItemCount
-        if (count <= 0) return
+        if (count <= 0) {
+            controllerQueueIds = emptyList()
+            return
+        }
+        val ids = ArrayList<String>(count)
         val synced = ArrayList<TrackEntity>(count)
         for (i in 0 until count) {
             val id = controller.getMediaItemAt(i).mediaId
+            ids += id
             val track = knownTracksById[id] ?: _queueTracks.value.find { it.id == id } ?: cachedQueue.find { it.id == id }
             if (track != null) {
                 synced += track
             }
         }
+        controllerQueueIds = ids
         if (synced.isNotEmpty()) {
             _queueTracks.value = synced
         }
     }
 
+    private fun resolveMediaIdAt(controller: MediaController, index: Int): String? {
+        val count = controller.mediaItemCount
+        if (index !in 0 until count) return null
+        if (controllerQueueIds.size == count) {
+            return controllerQueueIds[index]
+        }
+        return runCatching { controller.getMediaItemAt(index).mediaId }.getOrNull()
+    }
+
+    private fun findIndexByMediaId(controller: MediaController, trackId: String): Int {
+        val count = controller.mediaItemCount
+        if (count <= 0) return -1
+        if (controllerQueueIds.size == count) {
+            val cachedIdx = controllerQueueIds.indexOf(trackId)
+            if (cachedIdx >= 0) return cachedIdx
+        }
+        for (i in 0 until count) {
+            if (controller.getMediaItemAt(i).mediaId == trackId) return i
+        }
+        return -1
+    }
+
+    private fun ensurePlaybackServiceStarted() {
+        if (SoundLapaPlaybackService.isServiceRunning() && mediaController?.isConnected == true) {
+            return
+        }
+        runCatching {
+            val intent = android.content.Intent(context, SoundLapaPlaybackService::class.java)
+            ContextCompat.startForegroundService(context, intent)
+        }
+    }
+
     private fun prefetchUpcomingWindow(controller: MediaController, fromIndex: Int = controller.currentMediaItemIndex) {
+        // Only enqueue background prefetch if active track is already playing cleanly
+        if (!controller.isPlaying || controller.playbackState != Player.STATE_READY) return
         val count = controller.mediaItemCount
         if (count <= 1 || fromIndex !in 0 until count) return
         val repeatAll = controller.repeatMode == Player.REPEAT_MODE_ALL
@@ -335,7 +407,7 @@ class PlaybackController(
                     else -> -1
                 }
                 if (resolvedIdx >= 0 && resolvedIdx != fromIndex) {
-                    val id = controller.getMediaItemAt(resolvedIdx).mediaId
+                    val id = resolveMediaIdAt(controller, resolvedIdx) ?: continue
                     val track = knownTracksById[id] ?: _queueTracks.value.find { it.id == id }
                     if (track != null) add(track)
                 }
@@ -349,15 +421,11 @@ class PlaybackController(
     fun playFromActiveQueue(track: TrackEntity) {
         val controller = mediaController
         if (controller != null && controller.mediaItemCount > 0) {
-            var targetIdx = -1
-            for (i in 0 until controller.mediaItemCount) {
-                if (controller.getMediaItemAt(i).mediaId == track.id) {
-                    targetIdx = i
-                    break
-                }
-            }
+            val targetIdx = findIndexByMediaId(controller, track.id)
             if (targetIdx >= 0) {
                 knownTracksById[track.id] = track
+                AudioPrefetchCache.setActivePlaybackBusy(true)
+                ensurePlaybackServiceStarted()
                 SoundLapaPlaybackService.prepareCleanSingleDeckStart()
                 pendingSeekTargetMs = 0L
                 pendingSeekExpiresAt = System.currentTimeMillis() + 1200L
@@ -383,7 +451,6 @@ class PlaybackController(
                         transitionCounter = it.transitionCounter + 1,
                     )
                 }
-                prefetchUpcomingWindow(controller, targetIdx)
                 scope.launch(Dispatchers.IO) {
                     if (dao.getTrackById(track.id) == null) dao.upsertTrack(track)
                     preferences.savePlaybackState(track.id, 0L)
@@ -528,7 +595,6 @@ class PlaybackController(
         contextTitle: String? = null,
     ) {
         knownTracksById[track.id] = track
-        queue.forEach { knownTracksById[it.id] = it }
         val resolvedContext = contextTitle?.trim()?.takeIf { it.isNotEmpty() }
 
         val controller = mediaController ?: run {
@@ -553,101 +619,119 @@ class PlaybackController(
         errorRecoveryJob?.cancel()
         errorRetryCounts.remove(track.id)
 
-        val rawFiltered = queue.filter { resolveTrackUri(it) != null }
-        val normalizedQueue = if (resolveTrackUri(track) != null && rawFiltered.none { it.id == track.id }) {
-            listOf(track) + rawFiltered
-        } else {
-            rawFiltered.ifEmpty { listOfNotNull(track.takeIf { resolveTrackUri(it) != null }) }
-        }
-        val playableQueue = normalizedQueue.distinctBy { it.id }
-        val isSameQueueIds = _queueTracks.value.size == playableQueue.size &&
-            _queueTracks.value.indices.all { _queueTracks.value[it].id == playableQueue[it].id }
-        if (!isSameQueueIds) {
-            unshuffledQueueBackup = emptyList()
-            if (_playbackState.value.shuffleEnabled) {
-                _playbackState.update { it.copy(shuffleEnabled = false) }
-            }
-        }
-        _queueTracks.value = playableQueue
-        val targetIndex = playableQueue.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
-        val mediaItems = playableQueue.mapNotNull { toMediaItem(it) }
-        if (mediaItems.isEmpty()) return
+        // True O(1) main-thread guard: validate only the clicked track synchronously (<0.2ms)
+        val singleTargetItem = toMediaItem(track) ?: return
 
-        pendingSeekTargetMs = startPositionMs
+        val safeStart = startPositionMs.coerceAtLeast(0L)
+        pendingSeekTargetMs = safeStart
         pendingSeekExpiresAt = System.currentTimeMillis() + 1200L
         autoCrossfadeTriggeredTrackId = null
         rapidSkipTrackId = track.id
         rapidSkipExpiresAtMs = System.currentTimeMillis() + 3_000L
 
-        // Always start manual track selections cleanly on a single active deck so two audio
-        // streams can never overlap or double at playback start.
+        // Pause background prefetch immediately so the newly selected track loads at 100% speed
+        AudioPrefetchCache.setActivePlaybackBusy(true)
+        ensurePlaybackServiceStarted()
         SoundLapaPlaybackService.prepareCleanSingleDeckStart()
-        startMediaItems(
-            controller = controller,
-            mediaItems = mediaItems,
-            targetIndex = targetIndex,
-            startPositionMs = startPositionMs,
-            track = track,
-            prefetchQueue = playableQueue,
-            initialVolume = if (isClipAudioMuted) 0f else 1f,
-            contextTitle = resolvedContext,
-        )
-    }
+        controller.volume = if (isClipAudioMuted) 0f else 1f
 
-    private fun controllerQueueMatches(
-        controller: MediaController,
-        mediaItems: List<MediaItem>,
-    ): Boolean {
-        val count = controller.mediaItemCount
-        if (count != mediaItems.size || count == 0) return false
-        for (i in 0 until count) {
-            if (controller.getMediaItemAt(i).mediaId != mediaItems[i].mediaId) return false
-        }
-        return true
-    }
+        // O(1) same-queue fast-path: skip full queue iteration & Binder IPC if controller already holds this queue
+        val existingCount = controller.mediaItemCount
+        val sameQueueFingerprint = queue.isNotEmpty() &&
+            existingCount == controllerQueueIds.size &&
+            controllerQueueIds.size == queue.size &&
+            controllerQueueIds.firstOrNull() == queue.firstOrNull()?.id &&
+            controllerQueueIds.lastOrNull() == queue.lastOrNull()?.id &&
+            (queue.size < 3 || controllerQueueIds[queue.size / 2] == queue[queue.size / 2].id)
+        val fastTargetIndex = if (sameQueueFingerprint) controllerQueueIds.indexOf(track.id) else -1
 
-    private fun startMediaItems(
-        controller: MediaController,
-        mediaItems: List<MediaItem>,
-        targetIndex: Int,
-        startPositionMs: Long,
-        track: TrackEntity,
-        prefetchQueue: List<TrackEntity>,
-        initialVolume: Float?,
-        contextTitle: String? = null,
-    ) {
-        val safeStart = startPositionMs.coerceAtLeast(0L)
-        if (initialVolume != null) {
-            controller.volume = initialVolume
-        }
-        if (controllerQueueMatches(controller, mediaItems) && targetIndex in 0 until controller.mediaItemCount) {
-            controller.seekTo(targetIndex, safeStart)
+        if (sameQueueFingerprint && fastTargetIndex in 0 until existingCount) {
+            controller.seekTo(fastTargetIndex, safeStart)
             if (controller.playbackState == Player.STATE_IDLE) {
                 controller.prepare()
             }
+            controller.playWhenReady = true
+            controller.play()
         } else {
-            controller.setMediaItems(mediaItems, targetIndex, safeStart)
+            // Instant O(1) start: push ONLY the clicked track on Main Thread (1 MediaItem, <0.2ms),
+            // then filter, deduplicate, index, and splice the remaining queue off-main in 64-item chunks.
+            queueBuildJob?.cancel()
+            val generation = ++queueBuildGeneration
+            controllerQueueIds = listOf(singleTargetItem.mediaId)
+            controller.setMediaItem(singleTargetItem, safeStart)
             controller.prepare()
-        }
-        controller.playWhenReady = true
-        controller.play()
+            controller.playWhenReady = true
+            controller.play()
 
-        // Prefetch & disk-cache next 3 upcoming tracks in the background so switching has zero delay
-        val currentIdxInQueue = prefetchQueue.indexOfFirst { it.id == track.id }
-        val upcoming = if (currentIdxInQueue >= 0) {
-            buildList {
-                for (offset in 1..3) {
-                    prefetchQueue.getOrNull(currentIdxInQueue + offset)?.let { add(it) }
+            val queueSnapshot = queue
+            val previousQueueIds = _queueTracks.value.map { it.id }
+            queueBuildJob = scope.launch(Dispatchers.Default) {
+                for (item in queueSnapshot) {
+                    knownTracksById[item.id] = item
+                }
+                val rawFiltered = queueSnapshot.filter { resolveTrackUri(it) != null }
+                val normalizedQueue = if (rawFiltered.none { it.id == track.id }) {
+                    listOf(track) + rawFiltered
+                } else {
+                    rawFiltered.ifEmpty { listOf(track) }
+                }
+                val playableQueue = normalizedQueue.distinctBy { it.id }
+                val isSameQueueIds = previousQueueIds.size == playableQueue.size &&
+                    previousQueueIds.indices.all { previousQueueIds[it] == playableQueue[it].id }
+                val targetIndex = playableQueue.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
+
+                val prefixTracks = if (targetIndex > 0) playableQueue.subList(0, targetIndex) else emptyList()
+                val suffixTracks = if (targetIndex + 1 < playableQueue.size) {
+                    playableQueue.subList(targetIndex + 1, playableQueue.size)
+                } else {
+                    emptyList()
+                }
+                val prefixItems = prefixTracks.mapNotNull { toMediaItem(it) }
+                val suffixItems = suffixTracks.mapNotNull { toMediaItem(it) }
+
+                withContext(Dispatchers.Main.immediate) {
+                    val activeController = mediaController ?: return@withContext
+                    if (queueBuildGeneration != generation || !activeController.isConnected) return@withContext
+                    if (!isSameQueueIds) {
+                        unshuffledQueueBackup = emptyList()
+                        if (_playbackState.value.shuffleEnabled) {
+                            _playbackState.update { it.copy(shuffleEnabled = false) }
+                        }
+                    }
+                    _queueTracks.value = playableQueue
+                }
+
+                // Splice prefix & suffix in small 64-item chunks yielding between Binder IPC calls
+                // so even a 1,500-track playlist never drops a single UI frame.
+                val runningIds = ArrayList<String>(prefixItems.size + 1 + suffixItems.size).apply {
+                    add(singleTargetItem.mediaId)
+                }
+                var prefixInserted = 0
+                for (chunk in prefixItems.chunked(64)) {
+                    withContext(Dispatchers.Main.immediate) {
+                        val activeController = mediaController ?: return@withContext
+                        if (queueBuildGeneration != generation || !activeController.isConnected) return@withContext
+                        activeController.addMediaItems(prefixInserted, chunk)
+                        val chunkIds = chunk.map { it.mediaId }
+                        runningIds.addAll(prefixInserted, chunkIds)
+                        prefixInserted += chunk.size
+                        controllerQueueIds = runningIds.toList()
+                    }
+                    if (queueBuildGeneration != generation) return@launch
+                    yield()
+                }
+                for (chunk in suffixItems.chunked(64)) {
+                    withContext(Dispatchers.Main.immediate) {
+                        val activeController = mediaController ?: return@withContext
+                        if (queueBuildGeneration != generation || !activeController.isConnected) return@withContext
+                        activeController.addMediaItems(chunk)
+                        runningIds.addAll(chunk.map { it.mediaId })
+                        controllerQueueIds = runningIds.toList()
+                    }
+                    if (queueBuildGeneration != generation) return@launch
+                    yield()
                 }
             }
-        } else {
-            emptyList()
-        }
-        if (upcoming.isNotEmpty()) {
-            AudioPrefetchCache.prefetchUpcomingTracks(context, upcoming, dao)
-        }
-        prefetchQueue.getOrNull(currentIdxInQueue - 1)?.let { prev ->
-            FullStreamResolver.prefetchTracks(listOf(prev), dao)
         }
 
         playCountTracker.onTrackStarted(track.id, safeStart)
@@ -660,7 +744,7 @@ class PlaybackController(
                 positionMs = safeStart,
                 durationMs = track.durationMs,
                 transitionCounter = it.transitionCounter + 1,
-                playbackContextTitle = contextTitle,
+                playbackContextTitle = resolvedContext,
             )
         }
 
@@ -716,6 +800,7 @@ class PlaybackController(
                 }
                 controller.seekTo(0L)
             }
+            ensurePlaybackServiceStarted()
             controller.volume = if (isClipAudioMuted) 0f else 1f
             controller.playWhenReady = true
             controller.play()
@@ -788,17 +873,11 @@ class PlaybackController(
         seekTo(targetPos)
     }
 
-    private fun buildControllerMediaItems(controller: MediaController): List<MediaItem> {
-        val count = controller.mediaItemCount
-        if (count <= 0) return emptyList()
-        return List(count) { idx -> controller.getMediaItemAt(idx) }
-    }
-
     fun skipNext() {
-        val fallbackQueue = _queueTracks.value.ifEmpty { cachedQueue }
-            .filter { resolveTrackUri(it) != null }
         val controller = mediaController
         if (controller == null) {
+            val fallbackQueue = _queueTracks.value.ifEmpty { cachedQueue }
+                .filter { resolveTrackUri(it) != null }
             if (fallbackQueue.isNotEmpty()) {
                 val curId = _playbackState.value.currentTrackId
                 val curIdx = fallbackQueue.indexOfFirst { it.id == curId }
@@ -810,8 +889,10 @@ class PlaybackController(
             return
         }
 
-        val mediaItems = buildControllerMediaItems(controller)
-        if (mediaItems.size <= 1) {
+        val count = controller.mediaItemCount
+        if (count <= 1) {
+            val fallbackQueue = _queueTracks.value.ifEmpty { cachedQueue }
+                .filter { resolveTrackUri(it) != null }
             if (fallbackQueue.size > 1) {
                 val curId = controller.currentMediaItem?.mediaId ?: _playbackState.value.currentTrackId
                 val curIdx = fallbackQueue.indexOfFirst { it.id == curId }
@@ -824,37 +905,29 @@ class PlaybackController(
         errorRecoveryJob?.cancel()
         autoCrossfadeTriggeredTrackId = null
         val now = System.currentTimeMillis()
-        val rapidIdx = if (rapidSkipTrackId != null && now < rapidSkipExpiresAtMs) {
-            mediaItems.indexOfFirst { it.mediaId == rapidSkipTrackId }
-        } else {
-            -1
-        }
+        val activeRapid = rapidSkipTrackId?.takeIf { now < rapidSkipExpiresAtMs }
+        val rapidIdx = if (activeRapid != null) findIndexByMediaId(controller, activeRapid) else -1
 
         val nextIdx = if (rapidIdx >= 0) {
-            (rapidIdx + 1) % mediaItems.size
+            (rapidIdx + 1) % count
         } else if (controller.hasNextMediaItem()) {
             controller.nextMediaItemIndex
         } else {
             val curIdx = controller.currentMediaItemIndex
-            if (curIdx in mediaItems.indices) (curIdx + 1) % mediaItems.size else 0
+            if (curIdx in 0 until count) (curIdx + 1) % count else 0
         }
-        if (nextIdx !in mediaItems.indices) return
+        if (nextIdx !in 0 until count) return
 
-        val targetMediaId = mediaItems[nextIdx].mediaId
+        val targetMediaId = resolveMediaIdAt(controller, nextIdx) ?: return
         val targetTrack = knownTracksById[targetMediaId] ?: cachedQueue.find { t -> t.id == targetMediaId }
         rapidSkipTrackId = targetMediaId
         rapidSkipExpiresAtMs = now + 3_000L
         pendingSeekTargetMs = 0L
         pendingSeekExpiresAt = now + 2_500L
 
-        val upcomingWindow = listOfNotNull(
-            mediaItems.getOrNull((nextIdx + 1) % mediaItems.size)?.let { knownTracksById[it.mediaId] },
-            mediaItems.getOrNull((nextIdx + 2) % mediaItems.size)?.let { knownTracksById[it.mediaId] },
-            mediaItems.getOrNull((nextIdx + 3) % mediaItems.size)?.let { knownTracksById[it.mediaId] },
-        )
-        if (upcomingWindow.isNotEmpty()) {
-            AudioPrefetchCache.prefetchUpcomingTracks(context, upcomingWindow, dao)
-        }
+        // Pause background prefetch BEFORE seekTo so SimpleCache never contends with the active track
+        AudioPrefetchCache.setActivePlaybackBusy(true)
+        SoundLapaPlaybackService.prepareCleanSingleDeckStart()
 
         playCountTracker.onTrackStarted(targetMediaId, 0L)
         _positionMs.value = 0L
@@ -869,7 +942,6 @@ class PlaybackController(
             )
         }
 
-        SoundLapaPlaybackService.prepareCleanSingleDeckStart()
         controller.volume = if (isClipAudioMuted) 0f else 1f
         controller.seekTo(nextIdx, 0L)
         controller.playWhenReady = true
@@ -880,11 +952,11 @@ class PlaybackController(
     }
 
     fun skipPrevious() {
-        val fallbackQueue = _queueTracks.value.ifEmpty { cachedQueue }
-            .filter { resolveTrackUri(it) != null }
         val now = System.currentTimeMillis()
         val controller = mediaController
         if (controller == null) {
+            val fallbackQueue = _queueTracks.value.ifEmpty { cachedQueue }
+                .filter { resolveTrackUri(it) != null }
             if (fallbackQueue.isNotEmpty()) {
                 val curId = _playbackState.value.currentTrackId
                 val curIdx = fallbackQueue.indexOfFirst { it.id == curId }
@@ -896,27 +968,29 @@ class PlaybackController(
             return
         }
 
+        val count = controller.mediaItemCount
         val effectivePos = if (pendingSeekTargetMs >= 0L && now < pendingSeekExpiresAt) {
             pendingSeekTargetMs
         } else {
             controller.currentPosition
         }
         val inRapidSkipWindow = rapidSkipTrackId != null && now < rapidSkipExpiresAtMs
-        if (controller.mediaItemCount > 0 && effectivePos > 3000L && !inRapidSkipWindow) {
+        if (count > 0 && effectivePos > 3000L && !inRapidSkipWindow) {
             rapidSkipTrackId = controller.currentMediaItem?.mediaId ?: _playbackState.value.currentTrackId
             rapidSkipExpiresAtMs = now + 3_500L
             seekTo(0L)
             return
         }
 
-        val mediaItems = buildControllerMediaItems(controller)
-        if (mediaItems.size <= 1) {
+        if (count <= 1) {
+            val fallbackQueue = _queueTracks.value.ifEmpty { cachedQueue }
+                .filter { resolveTrackUri(it) != null }
             if (fallbackQueue.size > 1) {
                 val curId = controller.currentMediaItem?.mediaId ?: _playbackState.value.currentTrackId
                 val curIdx = fallbackQueue.indexOfFirst { it.id == curId }
                 val targetIdx = if (curIdx > 0) curIdx - 1 else fallbackQueue.lastIndex
                 playTrack(fallbackQueue[targetIdx], fallbackQueue, startPositionMs = 0L)
-            } else if (mediaItems.isNotEmpty()) {
+            } else if (count > 0) {
                 seekTo(0L)
             }
             return
@@ -924,35 +998,31 @@ class PlaybackController(
 
         errorRecoveryJob?.cancel()
         autoCrossfadeTriggeredTrackId = null
-        val rapidIdx = if (inRapidSkipWindow) {
-            mediaItems.indexOfFirst { it.mediaId == rapidSkipTrackId }
-        } else {
-            -1
-        }
+        val activeRapid = rapidSkipTrackId?.takeIf { inRapidSkipWindow }
+        val rapidIdx = if (activeRapid != null) findIndexByMediaId(controller, activeRapid) else -1
 
         val prevIdx = if (rapidIdx >= 0) {
-            if (rapidIdx - 1 >= 0) rapidIdx - 1 else mediaItems.lastIndex
+            if (rapidIdx - 1 >= 0) rapidIdx - 1 else count - 1
         } else if (controller.hasPreviousMediaItem()) {
             controller.previousMediaItemIndex
         } else {
             val curIdx = controller.currentMediaItemIndex
-            if (curIdx > 0) curIdx - 1 else mediaItems.lastIndex
+            if (curIdx > 0) curIdx - 1 else count - 1
         }
-        if (prevIdx !in mediaItems.indices) {
+        if (prevIdx !in 0 until count) {
             seekTo(0L)
             return
         }
 
-        val targetMediaId = mediaItems[prevIdx].mediaId
+        val targetMediaId = resolveMediaIdAt(controller, prevIdx) ?: return
         val targetTrack = knownTracksById[targetMediaId] ?: cachedQueue.find { t -> t.id == targetMediaId }
         rapidSkipTrackId = targetMediaId
         rapidSkipExpiresAtMs = now + 3_000L
         pendingSeekTargetMs = 0L
         pendingSeekExpiresAt = now + 2_500L
-        val prevOneMoreIdx = if (prevIdx - 1 >= 0) prevIdx - 1 else mediaItems.lastIndex
-        mediaItems.getOrNull(prevOneMoreIdx)?.let { knownTracksById[it.mediaId] }?.let { prevTrack ->
-            FullStreamResolver.prefetchTracks(listOf(prevTrack), dao)
-        }
+
+        AudioPrefetchCache.setActivePlaybackBusy(true)
+        SoundLapaPlaybackService.prepareCleanSingleDeckStart()
 
         playCountTracker.onTrackStarted(targetMediaId, 0L)
         _positionMs.value = 0L
@@ -967,7 +1037,6 @@ class PlaybackController(
             )
         }
 
-        SoundLapaPlaybackService.prepareCleanSingleDeckStart()
         controller.volume = if (isClipAudioMuted) 0f else 1f
         controller.seekTo(prevIdx, 0L)
         controller.playWhenReady = true
@@ -1081,8 +1150,6 @@ class PlaybackController(
                 }
 
                 _playbackState.update { it.copy(transitionCounter = it.transitionCounter + 1) }
-
-                prefetchUpcomingWindow(controller)
 
                 transitioningId?.let { id ->
                     playCountTracker.onTrackStarted(id, 0L)
@@ -1240,17 +1307,16 @@ class PlaybackController(
         positionTickerJob = scope.launch {
             var lastPersistedTrackId: String? = null
             var lastPersistedPosMs = -1L
-            var activeListeningTrackId: String? = null
             var lastListeningWallMs = 0L
-            var pendingListeningMs = 0L
 
             fun flushPendingListening(trackId: String?, force: Boolean) {
                 if (trackId == null) return
-                val minThreshold = if (force) 1000L else 30_000L
+                val minThreshold = if (force) 1000L else 10_000L
                 if (pendingListeningMs >= minThreshold) {
                     val deltaToFlush = pendingListeningMs
                     pendingListeningMs = 0L
                     val trackObj = knownTracksById[trackId]
+                        ?: _queueTracks.value.find { it.id == trackId }
                         ?: cachedQueue.find { it.id == trackId }
                     if (trackObj != null) {
                         launch(Dispatchers.IO) {

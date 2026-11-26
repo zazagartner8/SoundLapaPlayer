@@ -118,6 +118,7 @@ internal fun artistSubscriptionDocId(artistName: String): String =
 data class CloudUserSettings(
     val appLanguage: String = "ru",
     val darkLiquidGlass: Boolean = true,
+    val themeMode: String? = null,
     val accentColorArgb: Long = 0xFF8B5CF6L,
     val smoothTransitionEnabled: Boolean = true,
     val smoothTransitionDurationSec: Int = 3,
@@ -130,9 +131,21 @@ data class CloudUserSettings(
     val audioFocusMode: String = "PAUSE",
     val updatedAtMs: Long = 0L,
 ) {
+    fun resolvedThemeMode(): String {
+        val normalized = themeMode?.trim()?.uppercase()
+        return if (normalized in setOf("LIGHT", "DARK", "AMOLED")) {
+            normalized!!
+        } else if (darkLiquidGlass) {
+            "DARK"
+        } else {
+            "LIGHT"
+        }
+    }
+
     fun toMap(): Map<String, Any> = mapOf(
         "appLanguage" to appLanguage.trim().ifBlank { "ru" }.take(10),
         "darkLiquidGlass" to darkLiquidGlass,
+        "themeMode" to resolvedThemeMode(),
         "accentColorArgb" to accentColorArgb,
         "smoothTransitionEnabled" to smoothTransitionEnabled,
         "smoothTransitionDurationSec" to smoothTransitionDurationSec.coerceIn(1, 10),
@@ -150,7 +163,8 @@ data class CloudUserSettings(
         fun fromSoundLapaSettings(s: com.example.data.local.SoundLapaSettings): CloudUserSettings =
             CloudUserSettings(
                 appLanguage = s.appLanguage,
-                darkLiquidGlass = s.darkLiquidGlass,
+                darkLiquidGlass = s.themeMode.isDark,
+                themeMode = s.themeMode.name,
                 accentColorArgb = s.accentColorArgb,
                 smoothTransitionEnabled = s.smoothTransitionEnabled,
                 smoothTransitionDurationSec = s.smoothTransitionDurationSec,
@@ -168,9 +182,19 @@ data class CloudUserSettings(
             if (map == null || map.isEmpty()) return null
             val rawFocus = (map["audioFocusMode"] as? String)?.trim()?.uppercase()
             val normalizedFocus = if (rawFocus in setOf("PAUSE", "DUCK", "MIX")) rawFocus!! else "PAUSE"
+            val darkFlag = map["darkLiquidGlass"] as? Boolean ?: true
+            val rawTheme = (map["themeMode"] as? String)?.trim()?.uppercase()
+            val normalizedTheme = if (rawTheme in setOf("LIGHT", "DARK", "AMOLED")) {
+                rawTheme!!
+            } else if (darkFlag) {
+                "DARK"
+            } else {
+                "LIGHT"
+            }
             return CloudUserSettings(
                 appLanguage = (map["appLanguage"] as? String)?.take(10)?.ifBlank { "ru" } ?: "ru",
-                darkLiquidGlass = map["darkLiquidGlass"] as? Boolean ?: true,
+                darkLiquidGlass = normalizedTheme != "LIGHT",
+                themeMode = normalizedTheme,
                 accentColorArgb = (map["accentColorArgb"] as? Number)?.toLong() ?: 0xFF8B5CF6L,
                 smoothTransitionEnabled = map["smoothTransitionEnabled"] as? Boolean ?: true,
                 smoothTransitionDurationSec = ((map["smoothTransitionDurationSec"] as? Number)?.toInt() ?: 3).coerceIn(1, 10),
@@ -485,7 +509,7 @@ data class CloudBugReport(
         put("reporterName", reporterName.trim().ifBlank { "SoundLap User" }.take(64))
         reporterAvatarUrl?.trim()?.takeIf { it.isNotEmpty() }?.let { put("reporterAvatarUrl", it.take(MAX_CLOUD_AVATAR_LEN)) }
         put("message", message.trim().ifBlank { "Bug report" }.take(1000))
-        put("appVersion", appVersion.trim().ifBlank { "3.4.3" }.take(32))
+        put("appVersion", appVersion.trim().ifBlank { "3.4.4" }.take(32))
         put("status", BugReportStatus.OPEN.wireValue)
         put("createdAtMs", createdAtMs.coerceAtLeast(0L))
         put("createdAt", FieldValue.serverTimestamp())
@@ -991,6 +1015,8 @@ internal fun estimateUserCloudStorageBytes(
     tracks: List<CloudSavedTrack>,
     playlists: List<CloudUserPlaylist>,
     playlistItemsCount: Int,
+    friendsCount: Int = 0,
+    subscriptionsCount: Int = 0,
 ): Long {
     var total = 0L
     if (profile != null) {
@@ -998,11 +1024,24 @@ internal fun estimateUserCloudStorageBytes(
             buildMap {
                 put("userId", profile.userId)
                 put("displayName", profile.displayName)
+                put("username", profile.username)
                 put("email", profile.email)
                 put("photoUrl", profile.photoUrl)
                 put("bio", profile.bio)
                 put("avatarBlocked", profile.avatarBlocked)
+                put("accountUid", profile.accountUid)
+                put("appVersion", profile.appVersion)
+                put("searchHistory", profile.searchHistory)
+                put("listeningStatsJson", profile.listeningStatsJson)
                 put("settings", profile.settings)
+                put("isOnline", profile.isOnline)
+                put("lastActiveAtMs", profile.lastActiveAtMs)
+                put("currentTrackId", profile.currentTrackId)
+                put("currentTrackTitle", profile.currentTrackTitle)
+                put("currentTrackArtist", profile.currentTrackArtist)
+                put("currentTrackCoverUrl", profile.currentTrackCoverUrl)
+                put("currentTrackIsPlaying", profile.currentTrackIsPlaying)
+                put("currentTrackUpdatedAtMs", profile.currentTrackUpdatedAtMs)
             },
         )
     } else {
@@ -1039,11 +1078,16 @@ internal fun estimateUserCloudStorageBytes(
                 "name" to pl.name,
                 "description" to pl.description,
                 "coverArtPath" to pl.coverArtPath,
+                "isPinned" to pl.isPinned,
+                "pinnedAtMs" to pl.pinnedAtMs,
+                "sortMode" to pl.sortMode,
                 "playlistCreatedAtMs" to pl.playlistCreatedAtMs,
             ),
         )
     }
     total += playlistItemsCount.toLong().coerceAtLeast(0L) * 260L
+    total += friendsCount.toLong().coerceAtLeast(0L) * 340L
+    total += subscriptionsCount.toLong().coerceAtLeast(0L) * 320L
     return total
 }
 

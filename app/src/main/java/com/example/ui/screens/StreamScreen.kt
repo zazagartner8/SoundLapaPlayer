@@ -47,7 +47,10 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,9 +59,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextRange
@@ -69,11 +74,14 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.example.data.local.TrackEntity
 import com.example.ui.HomeUiState
+import com.example.ui.cache.PlaylistVisualCache
 import com.example.ui.components.QuickPickGridCard
+import com.example.ui.components.StartupReadinessEvaluator
 import com.example.ui.components.TrackRowItem
 import com.example.ui.components.rememberSoundLapaHaptics
 import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.i18n.filterDisplayLabel
+import com.example.ui.shaders.LocalIsFastScrolling
 import com.example.ui.shaders.TrackCoverArtwork
 import com.example.ui.theme.expressivePressScale
 
@@ -97,6 +105,7 @@ fun StreamScreen(
     onOpenTrendingAll: () -> Unit = {},
     onOpenRecommendedAll: () -> Unit = {},
     isInitialFeedSettled: Boolean = true,
+    onPopulatedContentLaidOut: () -> Unit = {},
 ) {
     val strings = LocalAppStrings.current
     val haptics = rememberSoundLapaHaptics()
@@ -113,6 +122,37 @@ fun StreamScreen(
     val currentOnToggleLike by rememberUpdatedState(onToggleLike)
     val currentOnOpenTrackOptions by rememberUpdatedState(onOpenTrackOptions)
 
+    val hasPopulatedContent = StartupReadinessEvaluator.isHomeSectionsReady(
+        quickPicksCount = state.quickPickRows.size,
+        recommendedCount = state.recommendedTracks.size,
+        trendingCount = state.trendingCarousel.size,
+        filteredCount = state.filteredTracks.size,
+        isOnline = state.isOnline,
+        isInitialFeedSettled = isInitialFeedSettled,
+        isRefreshingTrending = state.isRefreshingTrending,
+        isRefreshingRecommendations = state.isRefreshingRecommendations,
+        selectedFilter = state.selectedFilter,
+        isSearchActive = state.isSearchActive,
+    )
+    var populatedLaidOut by remember { mutableStateOf(false) }
+    var hasReportedPopulatedDraw by remember { mutableStateOf(false) }
+    val currentOnPopulatedLaidOut by rememberUpdatedState(onPopulatedContentLaidOut)
+
+    val isHomeScrolling by remember(listState, trendingRowState, recommendedRowState) {
+        derivedStateOf {
+            listState.isScrollInProgress ||
+                trendingRowState.isScrollInProgress ||
+                recommendedRowState.isScrollInProgress
+        }
+    }
+    LaunchedEffect(isHomeScrolling) {
+        PlaylistVisualCache.setScrollInProgress(isHomeScrolling)
+    }
+    DisposableEffect(Unit) {
+        onDispose { PlaylistVisualCache.setScrollInProgress(false) }
+    }
+
+    CompositionLocalProvider(LocalIsFastScrolling provides isHomeScrolling) {
     PullToRefreshBox(
         isRefreshing = state.isRefreshingHome,
         onRefresh = {
@@ -138,7 +178,23 @@ fun StreamScreen(
             state = listState,
             modifier = Modifier
                 .fillMaxSize()
-                .widthIn(max = 720.dp),
+                .widthIn(max = 720.dp)
+                .onGloballyPositioned { coords ->
+                    if (!populatedLaidOut &&
+                        hasPopulatedContent &&
+                        coords.size.width > 0 &&
+                        coords.size.height > 0
+                    ) {
+                        populatedLaidOut = true
+                    }
+                }
+                .drawWithContent {
+                    drawContent()
+                    if (!hasReportedPopulatedDraw && populatedLaidOut && hasPopulatedContent) {
+                        hasReportedPopulatedDraw = true
+                        currentOnPopulatedLaidOut()
+                    }
+                },
             contentPadding = PaddingValues(
                 start = 16.dp,
                 end = 16.dp,
@@ -237,46 +293,6 @@ fun StreamScreen(
                     }
                 }
 
-                if (state.trendingCarousel.isNotEmpty()) {
-                    item(key = "trending_carousel", contentType = "trending_carousel") {
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            SectionNavigationHeader(
-                                title = strings.trending,
-                                contentDescription = strings.startup.openAllCd,
-                                testTag = "home_trending_header",
-                                onClick = {
-                                    haptics.tick()
-                                    onOpenTrendingAll()
-                                },
-                            )
-                            LazyRow(
-                                state = trendingRowState,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            ) {
-                                items(
-                                    items = state.trendingCarousel,
-                                    key = { "trend_${it.id}" },
-                                    contentType = { "trending_card" },
-                                ) { track ->
-                                    val isCurrent = state.currentTrackId == track.id
-                                    val latestTrack by rememberUpdatedState(track)
-                                    val onTrendingClick = remember(track.id) {
-                                        {
-                                            haptics.tap()
-                                            currentOnPlayTrendingTrack(latestTrack)
-                                        }
-                                    }
-                                    TrendingSquareCard(
-                                        track = track,
-                                        isCurrent = isCurrent,
-                                        onClick = onTrendingClick,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
                 if (state.recommendedTracks.isNotEmpty()) {
                     item(key = "recommendations_carousel", contentType = "recommendations_carousel") {
                         Column(
@@ -314,6 +330,46 @@ fun StreamScreen(
                                         track = track,
                                         isCurrent = isCurrent,
                                         onClick = onRecommendedClick,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (state.trendingCarousel.isNotEmpty()) {
+                    item(key = "trending_carousel", contentType = "trending_carousel") {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            SectionNavigationHeader(
+                                title = strings.trending,
+                                contentDescription = strings.startup.openAllCd,
+                                testTag = "home_trending_header",
+                                onClick = {
+                                    haptics.tick()
+                                    onOpenTrendingAll()
+                                },
+                            )
+                            LazyRow(
+                                state = trendingRowState,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                items(
+                                    items = state.trendingCarousel,
+                                    key = { "trend_${it.id}" },
+                                    contentType = { "trending_card" },
+                                ) { track ->
+                                    val isCurrent = state.currentTrackId == track.id
+                                    val latestTrack by rememberUpdatedState(track)
+                                    val onTrendingClick = remember(track.id) {
+                                        {
+                                            haptics.tap()
+                                            currentOnPlayTrendingTrack(latestTrack)
+                                        }
+                                    }
+                                    TrendingSquareCard(
+                                        track = track,
+                                        isCurrent = isCurrent,
+                                        onClick = onTrendingClick,
                                     )
                                 }
                             }
@@ -421,6 +477,7 @@ fun StreamScreen(
                 }
             }
         }
+    }
     }
 }
 

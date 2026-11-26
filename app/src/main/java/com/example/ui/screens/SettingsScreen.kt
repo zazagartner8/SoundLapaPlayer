@@ -57,6 +57,7 @@ import androidx.compose.material.icons.rounded.DataSaverOn
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Contrast
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FolderOpen
@@ -114,6 +115,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.documentfile.provider.DocumentFile
+import com.example.data.local.AppThemeMode
 import com.example.data.local.AudioFocusMode
 import com.example.data.remote.AvatarModerationStatus
 import com.example.ui.MainUiState
@@ -131,6 +133,7 @@ import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.theme.LiquidCyan
 import com.example.ui.theme.LiquidMint
 import com.example.ui.theme.LiquidRose
+import com.example.ui.theme.LocalIsAmoledTheme
 import kotlin.math.roundToInt
 
 private fun formatRgbHex(argb: Long): String {
@@ -164,6 +167,7 @@ fun SettingsScreen(
     onSelectLanguage: (String) -> Unit,
     onSelectAccentColor: (Long) -> Unit,
     onToggleDarkTheme: (Boolean) -> Unit,
+    onSelectThemeMode: (AppThemeMode) -> Unit = { onToggleDarkTheme(it.isDark) },
     onToggleSmoothTransition: (Boolean) -> Unit,
     onChangeSmoothTransitionDuration: (Int) -> Unit,
     onToggleHaptics: (Boolean) -> Unit = {},
@@ -1157,36 +1161,47 @@ fun SettingsScreen(
                             title = strings.settingsAppearanceSection,
                             accent = accent,
                         ) {
-                            // Two explicit theme buttons: Light vs Dark
+                            // Three explicit theme buttons: Light vs Dark vs AMOLED
                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    val isLight = !state.settings.darkLiquidGlass
-                                    val isDark = state.settings.darkLiquidGlass
+                                    val activeMode = state.settings.themeMode
 
                                     ThemeChoiceButton(
-                                        selected = isLight,
+                                        selected = activeMode == AppThemeMode.LIGHT,
                                         icon = Icons.Rounded.LightMode,
                                         label = strings.settingsLightThemeButton,
                                         accent = accent,
                                         testTag = "settings_light_theme_button",
                                         onClick = {
                                             haptics.tick()
-                                            onToggleDarkTheme(false)
+                                            onSelectThemeMode(AppThemeMode.LIGHT)
                                         },
                                         modifier = Modifier.weight(1f),
                                     )
                                     ThemeChoiceButton(
-                                        selected = isDark,
+                                        selected = activeMode == AppThemeMode.DARK,
                                         icon = Icons.Rounded.DarkMode,
                                         label = strings.settingsDarkThemeButton,
                                         accent = accent,
                                         testTag = "settings_dark_theme_button",
                                         onClick = {
                                             haptics.tick()
-                                            onToggleDarkTheme(true)
+                                            onSelectThemeMode(AppThemeMode.DARK)
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    ThemeChoiceButton(
+                                        selected = activeMode == AppThemeMode.AMOLED,
+                                        icon = Icons.Rounded.Contrast,
+                                        label = strings.settingsAmoledThemeButton,
+                                        accent = accent,
+                                        testTag = "settings_amoled_theme_button",
+                                        onClick = {
+                                            haptics.tick()
+                                            onSelectThemeMode(AppThemeMode.AMOLED)
                                         },
                                         modifier = Modifier.weight(1f),
                                     )
@@ -2115,12 +2130,12 @@ private fun ThemeChoiceButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Row(
+    Column(
         modifier = modifier
             .clip(RoundedCornerShape(18.dp))
             .background(
                 if (selected) accent.copy(alpha = 0.22f)
-                else MaterialTheme.colorScheme.background.copy(alpha = 0.55f),
+                else MaterialTheme.colorScheme.background.copy(alpha = 0.65f),
             )
             .border(
                 width = if (selected) 1.5.dp else 1.dp,
@@ -2128,23 +2143,24 @@ private fun ThemeChoiceButton(
                 shape = RoundedCornerShape(18.dp),
             )
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 12.dp)
+            .padding(horizontal = 8.dp, vertical = 12.dp)
             .testTag(testTag),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         Icon(
             imageVector = icon,
             contentDescription = null,
             tint = if (selected) accent else MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(18.dp),
+            modifier = Modifier.size(20.dp),
         )
-        Spacer(Modifier.width(8.dp))
         Text(
             text = label,
-            style = MaterialTheme.typography.labelLarge,
+            style = MaterialTheme.typography.labelMedium,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
             color = if (selected) accent else MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -2156,6 +2172,7 @@ private fun SettingsCard(
     accent: Color,
     content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
 ) {
+    val isAmoled = LocalIsAmoledTheme.current
     Surface(
         modifier = Modifier
             .fillMaxWidth()
@@ -2165,7 +2182,11 @@ private fun SettingsCard(
                 shape = RoundedCornerShape(26.dp),
             ),
         shape = RoundedCornerShape(26.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        color = if (isAmoled) {
+            Color(0xFF0A0A0E)
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+        },
         contentColor = MaterialTheme.colorScheme.onSurface,
     ) {
         Column(

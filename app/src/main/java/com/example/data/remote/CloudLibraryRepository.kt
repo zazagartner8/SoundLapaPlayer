@@ -24,6 +24,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
@@ -1011,6 +1012,7 @@ class CloudLibraryRepository(
     suspend fun syncCloudMetricsFromLocal(
         dao: SoundLapaDao,
         profileSnapshot: CloudUserProfile? = null,
+        friendsCount: Int = 0,
     ): Result<CloudUserMetrics> = withContext(Dispatchers.IO) {
         val uid = try {
             requireUserId()
@@ -1021,6 +1023,7 @@ class CloudLibraryRepository(
             val tracks = dao.getAllTracksOnce()
             val playlists = dao.getAllPlaylistsOnce()
             val refs = dao.getAllPlaylistRefsOnce()
+            val subscriptionsCount = runCatching { dao.observeArtistSubscriptions().first().size }.getOrDefault(0)
             val refTrackIds = refs.mapTo(HashSet()) { it.trackId }
             val personalTracks = tracks
                 .filter { it.isLiked || it.isUserUpload || it.id in refTrackIds }
@@ -1031,6 +1034,8 @@ class CloudLibraryRepository(
                 tracks = personalTracks,
                 playlists = cloudPlaylists,
                 playlistItemsCount = refs.size,
+                friendsCount = friendsCount,
+                subscriptionsCount = subscriptionsCount,
             )
             syncCloudMetricsSnapshot(
                 storageBytes = estimatedBytes,
@@ -2205,6 +2210,7 @@ class CloudLibraryRepository(
         trackCoverUrl: String?,
         isPlaying: Boolean,
         appVersion: String? = com.example.BuildConfig.VERSION_NAME,
+        listeningEvents: List<com.example.data.local.ListeningPlayEvent>? = null,
     ): Result<Unit> = withContext(Dispatchers.IO) {
         val uid = try {
             requireUserId()
@@ -2218,6 +2224,9 @@ class CloudLibraryRepository(
         val cleanArtist = trackArtist?.trim()?.takeIf { it.isNotEmpty() }?.take(180)
         val cleanCover = compactCloudUrl(trackCoverUrl, 320)
         val cleanVersion = appVersion?.trim()?.takeIf { it.isNotEmpty() }?.take(32)
+        val encodedStats = listeningEvents
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { CloudUserProfile.encodeListeningEventsForCloud(it) }
         try {
             val snap = docRef.get().await()
             if (snap.exists()) {
@@ -2228,6 +2237,9 @@ class CloudLibraryRepository(
                     put("currentTrackUpdatedAtMs", now)
                     if (cleanVersion != null) {
                         put("appVersion", cleanVersion)
+                    }
+                    if (encodedStats != null) {
+                        put("listeningStatsJson", encodedStats)
                     }
                     if (cleanTrackId != null) {
                         put("currentTrackId", cleanTrackId)
@@ -2258,6 +2270,7 @@ class CloudLibraryRepository(
                     email = auth.currentUser?.email,
                     photoUrl = auth.currentUser?.photoUrl?.toString(),
                     appVersion = cleanVersion,
+                    listeningStatsJson = encodedStats,
                 )
                 val createMap = baseProfile.toCreateMap(uid).toMutableMap()
                 createMap["isOnline"] = isOnline
@@ -2454,6 +2467,7 @@ class CloudLibraryRepository(
         metrics: CloudUserMetrics?,
         banRecord: CloudBanRecord?,
         fallbackUid: String,
+        minProfileBytes: Long = 0L,
     ): DeveloperUserOverview {
         val uid = profile.userId.ifBlank { fallbackUid }
         val nowMs = System.currentTimeMillis()
@@ -2461,6 +2475,8 @@ class CloudLibraryRepository(
             profile = profile,
             nowMs = nowMs,
         )
+        val metricBytes = metrics?.storageBytes?.coerceAtLeast(0L) ?: 0L
+        val resolvedStorageBytes = maxOf(metricBytes, minProfileBytes.coerceAtLeast(0L))
         return DeveloperUserOverview(
             userId = uid,
             accountUid = profile.accountUid?.takeIf { it.isNotBlank() }
@@ -2478,7 +2494,7 @@ class CloudLibraryRepository(
             currentTrackCoverUrl = profile.currentTrackCoverUrl?.takeIf { it.isNotBlank() },
             currentTrackIsPlaying = effectiveTrackIsPlaying,
             currentTrackUpdatedAtMs = profile.currentTrackUpdatedAtMs,
-            storageBytes = metrics?.storageBytes?.coerceAtLeast(0L) ?: 0L,
+            storageBytes = resolvedStorageBytes,
             tracksCount = metrics?.tracksCount?.coerceAtLeast(0) ?: 0,
             playlistsCount = metrics?.playlistsCount?.coerceAtLeast(0) ?: 0,
             listeningEvents = profile.parsedListeningEvents(),
@@ -2532,11 +2548,13 @@ class CloudLibraryRepository(
                             DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
                         ) ?: return@mapNotNull null
                         val uid = profile.userId.ifBlank { doc.id }
+                        val profileDocBytes = estimateFirestoreDocBytes(doc.reference.path, doc.data)
                         buildDeveloperUserOverview(
                             profile = profile,
                             metrics = metricsByUid[uid],
                             banRecord = bansByUid[uid],
                             fallbackUid = doc.id,
+                            minProfileBytes = profileDocBytes,
                         )
                     }.sortedWith(
                         compareByDescending<DeveloperUserOverview> { it.isOnline }
@@ -2655,8 +2673,29 @@ class CloudLibraryRepository(
                         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
                     ).sortedByDescending { it.subscribedAtMs }
 
-                    val baseOverview = buildDeveloperUserOverview(profile, metric, banRecord, safeUid)
+                    val profileDocBytes = if (userSnap.exists()) {
+                        estimateFirestoreDocBytes(userSnap.reference.path, userSnap.data)
+                    } else {
+                        0L
+                    }
+                    val totalPlaylistItemsCount = playlistDetails.sumOf { it.tracks.size }
+                    val exactAccountBytes = estimateUserCloudStorageBytes(
+                        profile = profile,
+                        tracks = savedTracks,
+                        playlists = playlistDetails.map { it.playlist },
+                        playlistItemsCount = totalPlaylistItemsCount,
+                        friendsCount = friends.size,
+                        subscriptionsCount = subscriptions.size,
+                    )
+                    val baseOverview = buildDeveloperUserOverview(
+                        profile = profile,
+                        metrics = metric,
+                        banRecord = banRecord,
+                        fallbackUid = safeUid,
+                        minProfileBytes = profileDocBytes,
+                    )
                     val enrichedOverview = baseOverview.copy(
+                        storageBytes = maxOf(baseOverview.storageBytes, exactAccountBytes, profileDocBytes),
                         tracksCount = maxOf(baseOverview.tracksCount, savedTracks.size),
                         playlistsCount = maxOf(baseOverview.playlistsCount, playlistDetails.size),
                     )

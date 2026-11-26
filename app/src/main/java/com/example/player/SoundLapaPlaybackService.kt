@@ -1,6 +1,9 @@
 package com.example.player
 
 import android.annotation.SuppressLint
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
@@ -113,7 +116,15 @@ class SoundLapaPlaybackService : MediaSessionService() {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var lastWakeLockRenewMs: Long = 0L
     private val activeNetworkResolutions = AtomicInteger(0)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var pendingNotificationForceForeground = false
+    private val coalescedNotificationRefresh = Runnable {
+        val forceFg = pendingNotificationForceForeground
+        pendingNotificationForceForeground = false
+        performNotificationRefreshNow(forceFg)
+    }
 
     private fun desiredPrimaryVolume(): Float = when {
         clipAudioMuteOverride -> 0f
@@ -221,14 +232,18 @@ class SoundLapaPlaybackService : MediaSessionService() {
             val player = activePlayer ?: return
             if (playbackState == Player.STATE_READY) {
                 player.currentMediaItem?.mediaId?.let { serviceRetryCounts.remove(it) }
-                prefetchUpcomingForActiveDeck(player)
+            }
+            if (playbackState == Player.STATE_BUFFERING) {
+                AudioPrefetchCache.setActivePlaybackBusy(true)
             }
             if (playbackState == Player.STATE_IDLE || playbackState == Player.STATE_ENDED) {
                 cancelCrossfade(restorePrimaryVolume = true)
+                AudioPrefetchCache.setActivePlaybackBusy(false)
             }
             updateAudioFocusTelemetry(player, player.playbackSuppressionReason)
             refreshWakeLocks()
             ensureSupervisorState(player)
+            refreshNotificationAlive()
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -236,9 +251,13 @@ class SoundLapaPlaybackService : MediaSessionService() {
             if (isPlaying && currentFocusMode != AudioFocusMode.MIX) {
                 ensureAppAudioFocusRequested()
             }
+            if (!isPlaying && !player.playWhenReady) {
+                AudioPrefetchCache.setActivePlaybackBusy(false)
+            }
             updateAudioFocusTelemetry(player, player.playbackSuppressionReason)
             refreshWakeLocks()
             ensureSupervisorState(player)
+            refreshNotificationAlive()
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
@@ -254,10 +273,12 @@ class SoundLapaPlaybackService : MediaSessionService() {
             }
             if (!playWhenReady) {
                 serviceRecoveryJob?.cancel()
+                AudioPrefetchCache.setActivePlaybackBusy(false)
             }
             updateAudioFocusTelemetry(player, player.playbackSuppressionReason)
             refreshWakeLocks()
             ensureSupervisorState(player)
+            refreshNotificationAlive()
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -273,8 +294,18 @@ class SoundLapaPlaybackService : MediaSessionService() {
                 autoCrossfadeTriggeredTrackId = null
             }
             id?.let { serviceRetryCounts.remove(it) }
-            prefetchUpcomingForActiveDeck(player)
+            // Reset prefetch gate so active track finishes loading at 100% speed before background prefetch starts
+            lastPrefetchedTrackId = null
+            if (player.playWhenReady && player.playbackState != Player.STATE_READY) {
+                AudioPrefetchCache.setActivePlaybackBusy(true)
+            }
+            // Ensure automatic background transitions keep audio focus & wake locks active
+            if (player.playWhenReady && currentFocusMode != AudioFocusMode.MIX) {
+                ensureAppAudioFocusRequested()
+            }
             refreshWakeLocks()
+            ensureSupervisorState(player)
+            refreshNotificationAlive()
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -283,11 +314,15 @@ class SoundLapaPlaybackService : MediaSessionService() {
             val mediaId = currentMedia.mediaId
             val rawUri = currentMedia.localConfiguration?.uri?.toString()
             val sourceUriExtra = currentMedia.mediaMetadata.extras?.getString("source_uri")
+            val shouldKeepPlaying = player.playWhenReady
 
             FullStreamResolver.invalidateCachedStream(rawUri)
             FullStreamResolver.invalidateCachedStream(sourceUriExtra)
+            AudioPrefetchCache.evictTrack(this@SoundLapaPlaybackService, mediaId)
+            AudioPrefetchCache.setActivePlaybackBusy(true)
 
             if (!isNetworkCurrentlyAvailable(this@SoundLapaPlaybackService)) {
+                AudioPrefetchCache.setActivePlaybackBusy(false)
                 refreshWakeLocks()
                 return
             }
@@ -302,7 +337,7 @@ class SoundLapaPlaybackService : MediaSessionService() {
                 serviceRecoveryJob?.cancel()
                 serviceRecoveryJob = serviceScope.launch {
                     refreshWakeLocks()
-                    delay(350L * nextAttempt)
+                    delay(300L * nextAttempt)
                     val target = activePlayer ?: return@launch
                     if (target.mediaItemCount > 0 && target.currentMediaItem?.mediaId == mediaId) {
                         target.seekTo(idx, resumePos)
@@ -311,8 +346,28 @@ class SoundLapaPlaybackService : MediaSessionService() {
                         target.play()
                     }
                     refreshWakeLocks()
+                    refreshNotificationAlive()
+                }
+            } else if (shouldKeepPlaying && player.hasNextMediaItem()) {
+                // Never stall paused in background if one track's source is permanently broken — advance cleanly
+                serviceRetryCounts.remove(mediaId)
+                cancelCrossfade(restorePrimaryVolume = true)
+                serviceRecoveryJob?.cancel()
+                serviceRecoveryJob = serviceScope.launch {
+                    refreshWakeLocks()
+                    delay(250L)
+                    val target = activePlayer ?: return@launch
+                    if (target.hasNextMediaItem()) {
+                        target.seekToNextMediaItem()
+                        target.playWhenReady = true
+                        target.prepare()
+                        target.play()
+                    }
+                    refreshWakeLocks()
+                    refreshNotificationAlive()
                 }
             } else {
+                AudioPrefetchCache.setActivePlaybackBusy(false)
                 refreshWakeLocks()
             }
         }
@@ -361,7 +416,10 @@ class SoundLapaPlaybackService : MediaSessionService() {
         activePlayer = playerA
         standbyPlayer = null
 
+        ensurePlaybackNotificationChannel()
         val notificationProvider = DefaultMediaNotificationProvider.Builder(this)
+            .setChannelId(PLAYBACK_NOTIFICATION_CHANNEL_ID)
+            .setChannelName(R.string.notification_channel_playback)
             .build()
             .apply {
                 setSmallIcon(R.drawable.ic_notification_music)
@@ -439,21 +497,86 @@ class SoundLapaPlaybackService : MediaSessionService() {
         }
     }
 
+    private fun ensurePlaybackNotificationChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        runCatching {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            if (nm.getNotificationChannel(PLAYBACK_NOTIFICATION_CHANNEL_ID) == null) {
+                val channel = NotificationChannel(
+                    PLAYBACK_NOTIFICATION_CHANNEL_ID,
+                    getString(R.string.notification_channel_playback),
+                    NotificationManager.IMPORTANCE_LOW,
+                ).apply {
+                    setShowBadge(false)
+                    lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                    enableLights(false)
+                    enableVibration(false)
+                }
+                nm.createNotificationChannel(channel)
+            }
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {
+        val player = session.player
+        val hasQueue = player.mediaItemCount > 0
+        val shouldKeepForeground = startInForegroundRequired ||
+            (hasQueue && (player.playWhenReady ||
+                player.isPlaying ||
+                player.playbackState == Player.STATE_BUFFERING ||
+                crossfadeJob?.isActive == true ||
+                serviceRecoveryJob?.isActive == true ||
+                activeNetworkResolutions.get() > 0))
+        try {
+            super.onUpdateNotification(session, shouldKeepForeground)
+        } catch (_: Exception) {
+            // On Android 12+ if OS blocks foreground promotion transiently, still post/keep notification
+            runCatching { super.onUpdateNotification(session, false) }
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun refreshNotificationAlive(forceForeground: Boolean = false) {
+        if (forceForeground) {
+            pendingNotificationForceForeground = true
+        }
+        mainHandler.removeCallbacks(coalescedNotificationRefresh)
+        mainHandler.post(coalescedNotificationRefresh)
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun performNotificationRefreshNow(forceForeground: Boolean) {
+        val session = mediaSession ?: return
+        val player = session.player
+        if (player.mediaItemCount <= 0) return
+        val keepFg = forceForeground ||
+            player.playWhenReady ||
+            player.isPlaying ||
+            player.playbackState == Player.STATE_BUFFERING ||
+            crossfadeJob?.isActive == true ||
+            serviceRecoveryJob?.isActive == true
+        onUpdateNotification(session, keepFg)
+    }
+
     @SuppressLint("WakelockTimeout")
-    private fun refreshWakeLocks() {
+    private fun refreshWakeLocks(forceRenew: Boolean = false) {
         val player = activePlayer
         val needActiveLocks = (player != null &&
             (player.isPlaying ||
-                (player.playWhenReady && player.playbackState == Player.STATE_BUFFERING))) ||
+                player.playWhenReady ||
+                player.playbackState == Player.STATE_BUFFERING)) ||
             crossfadeJob?.isActive == true ||
             serviceRecoveryJob?.isActive == true ||
             activeNetworkResolutions.get() > 0
 
         if (needActiveLocks) {
+            val now = SystemClock.elapsedRealtime()
             runCatching {
                 val wl = wakeLock
-                if (wl != null && !wl.isHeld) {
+                if (wl != null && (!wl.isHeld || forceRenew || (now - lastWakeLockRenewMs) > 4 * 60_000L)) {
                     wl.acquire(10 * 60 * 1000L)
+                    lastWakeLockRenewMs = now
                 }
             }
             runCatching {
@@ -483,6 +606,7 @@ class SoundLapaPlaybackService : MediaSessionService() {
         if (!shouldRun) {
             supervisorJob?.cancel()
             supervisorJob = null
+            AudioPrefetchCache.setActivePlaybackBusy(false)
             return
         }
         if (supervisorJob?.isActive == true) return
@@ -490,6 +614,8 @@ class SoundLapaPlaybackService : MediaSessionService() {
             var stalledSinceMs = 0L
             var lastObservedBufferedPos = -1L
             var lastObservedTrackId: String? = null
+            var healthyReadySinceMs = 0L
+            var idleRecoverAttempts = 0
             while (isActive) {
                 val current = activePlayer
                 if (current == null || (!current.playWhenReady && !current.isPlaying && crossfadeJob?.isActive != true)) {
@@ -500,15 +626,67 @@ class SoundLapaPlaybackService : MediaSessionService() {
                 val trackId = current.currentMediaItem?.mediaId
                 val state = current.playbackState
                 val now = SystemClock.elapsedRealtime()
+                val duration = current.duration
+                val pos = current.currentPosition.coerceAtLeast(0L)
+                val bufferedPos = current.bufferedPosition.coerceAtLeast(pos)
+                val bufferedAheadMs = (bufferedPos - pos).coerceAtLeast(0L)
 
-                // 1. Background buffering stall detector & auto-recovery
+                // 0. Cooperative silent prefetch gate:
+                // Only allow silent background prefetching when active track is playing smoothly
+                // with a healthy buffer ahead (or buffered to end), so active audio is never starved.
+                val nearBufferedEnd = duration > 0L && bufferedPos >= (duration - 2_000L).coerceAtLeast(0L)
+                val isActiveHealthy = current.isPlaying &&
+                    state == Player.STATE_READY &&
+                    activeNetworkResolutions.get() == 0 &&
+                    (bufferedAheadMs >= 8_000L || nearBufferedEnd)
+
+                if (isActiveHealthy) {
+                    if (healthyReadySinceMs == 0L || trackId != lastObservedTrackId) {
+                        healthyReadySinceMs = now
+                    }
+                    AudioPrefetchCache.setActivePlaybackBusy(false)
+                    if (now - healthyReadySinceMs >= 1_200L && trackId != null) {
+                        prefetchUpcomingForActiveDeck(current)
+                    }
+                } else {
+                    healthyReadySinceMs = 0L
+                    val needsFullPriority = current.playWhenReady &&
+                        (state == Player.STATE_BUFFERING ||
+                            activeNetworkResolutions.get() > 0 ||
+                            bufferedAheadMs < 6_000L)
+                    AudioPrefetchCache.setActivePlaybackBusy(needsFullPriority)
+                }
+
+                // 1a. Background unexpected IDLE recovery (prevents silent pause on background auto-next)
+                if (current.playWhenReady &&
+                    state == Player.STATE_IDLE &&
+                    current.mediaItemCount > 0 &&
+                    serviceRecoveryJob?.isActive != true &&
+                    crossfadeJob?.isActive != true
+                ) {
+                    if (idleRecoverAttempts < 3) {
+                        idleRecoverAttempts++
+                        runCatching {
+                            if (currentFocusMode != AudioFocusMode.MIX) {
+                                ensureAppAudioFocusRequested()
+                            }
+                            current.prepare()
+                            current.play()
+                            refreshNotificationAlive(forceForeground = true)
+                        }
+                    }
+                } else if (state == Player.STATE_READY) {
+                    idleRecoverAttempts = 0
+                }
+
+                // 1b. Background buffering stall detector & auto-recovery
                 if (current.playWhenReady && state == Player.STATE_BUFFERING && !current.isPlaying) {
                     val buf = current.bufferedPosition
                     if (trackId != lastObservedTrackId || buf > lastObservedBufferedPos + 1500L) {
                         lastObservedTrackId = trackId
                         lastObservedBufferedPos = buf
                         stalledSinceMs = now
-                    } else if (stalledSinceMs > 0L && now - stalledSinceMs > 16_000L) {
+                    } else if (stalledSinceMs > 0L && now - stalledSinceMs > 10_000L) {
                         stalledSinceMs = now
                         recoverStalledStreamInBackground(current)
                     }
@@ -518,18 +696,14 @@ class SoundLapaPlaybackService : MediaSessionService() {
                     lastObservedTrackId = trackId
                 }
 
-                // 2. Background next-track pre-resolve & service-hosted end-of-track auto-crossfade
-                val duration = current.duration
-                val pos = current.currentPosition.coerceAtLeast(0L)
+                // 2. Service-hosted end-of-track auto-crossfade (only when next track is already warm
+                // so background transitions NEVER stall waiting on a cold standby deck)
                 if (current.isPlaying &&
                     state == Player.STATE_READY &&
                     duration > 0L &&
                     trackId != null
                 ) {
                     val remaining = (duration - pos).coerceAtLeast(0L)
-                    if (remaining <= 16_000L) {
-                        prefetchUpcomingForActiveDeck(current)
-                    }
                     if (smoothTransitionEnabled &&
                         !clipAudioMuteOverride &&
                         crossfadeJob?.isActive != true &&
@@ -545,8 +719,9 @@ class SoundLapaPlaybackService : MediaSessionService() {
                             val nextIdx = current.nextMediaItemIndex
                             val count = current.mediaItemCount
                             if (nextIdx in 0 until count) {
-                                val items = List(count) { idx -> current.getMediaItemAt(idx) }
-                                if (items[nextIdx].mediaId != trackId) {
+                                val nextItem = current.getMediaItemAt(nextIdx)
+                                if (nextItem.mediaId != trackId && isMediaItemWarmForCrossfade(nextItem)) {
+                                    val items = List(count) { idx -> current.getMediaItemAt(idx) }
                                     autoCrossfadeTriggeredTrackId = trackId
                                     startDualDeckCrossfade(
                                         mediaItems = items,
@@ -557,7 +732,15 @@ class SoundLapaPlaybackService : MediaSessionService() {
                                         shuffleEnabled = current.shuffleModeEnabled,
                                         maxLeadWaitMs = 2_400L,
                                         fallbackApplyOnActive = {
-                                            activePlayer?.volume = desiredPrimaryVolume()
+                                            activePlayer?.let { active ->
+                                                active.volume = desiredPrimaryVolume()
+                                                if (active.playbackState == Player.STATE_ENDED && active.hasNextMediaItem()) {
+                                                    active.seekToNextMediaItem()
+                                                    active.playWhenReady = true
+                                                    active.prepare()
+                                                    active.play()
+                                                }
+                                            }
                                         },
                                         onDeckActivated = { _, _ -> },
                                     )
@@ -569,8 +752,20 @@ class SoundLapaPlaybackService : MediaSessionService() {
                 delay(350L)
             }
             supervisorJob = null
+            AudioPrefetchCache.setActivePlaybackBusy(false)
             refreshWakeLocks()
         }
+    }
+
+    private fun isMediaItemWarmForCrossfade(item: MediaItem): Boolean {
+        val rawUri = (item.localConfiguration?.uri ?: item.requestMetadata.mediaUri)?.toString().orEmpty()
+        if (rawUri.isBlank()) return false
+        if (rawUri.startsWith("file://") || rawUri.startsWith("content://") || rawUri.startsWith("android.resource://")) {
+            return true
+        }
+        val streamWarm = FullStreamResolver.peekCachedOrDirectStreamSync(rawUri) != null
+        val diskWarm = AudioPrefetchCache.hasWarmCachedAudio(applicationContext, item.mediaId)
+        return streamWarm || diskWarm
     }
 
     private fun recoverStalledStreamInBackground(player: ExoPlayer) {
@@ -578,23 +773,39 @@ class SoundLapaPlaybackService : MediaSessionService() {
         val media = player.currentMediaItem ?: return
         val mediaId = media.mediaId
         val attempts = serviceRetryCounts[mediaId] ?: 0
-        if (attempts >= 4) return
+        if (attempts >= 4) {
+            if (player.playWhenReady && player.hasNextMediaItem()) {
+                serviceRetryCounts.remove(mediaId)
+                serviceScope.launch {
+                    if (player === activePlayer && player.hasNextMediaItem()) {
+                        player.seekToNextMediaItem()
+                        player.playWhenReady = true
+                        player.prepare()
+                        player.play()
+                        refreshNotificationAlive(forceForeground = true)
+                    }
+                }
+            }
+            return
+        }
         serviceRetryCounts[mediaId] = attempts + 1
 
         val rawUri = media.localConfiguration?.uri?.toString()
         val sourceUri = media.mediaMetadata.extras?.getString("source_uri")
         FullStreamResolver.invalidateCachedStream(rawUri)
         FullStreamResolver.invalidateCachedStream(sourceUri)
+        AudioPrefetchCache.evictTrack(this, mediaId)
 
         val resumePos = player.currentPosition.coerceAtLeast(0L)
         val idx = player.currentMediaItemIndex.coerceIn(0, (player.mediaItemCount - 1).coerceAtLeast(0))
         serviceScope.launch {
-            refreshWakeLocks()
+            refreshWakeLocks(forceRenew = true)
             if (player === activePlayer && player.mediaItemCount > 0) {
                 player.seekTo(idx, resumePos)
                 player.playWhenReady = true
                 player.prepare()
                 player.play()
+                refreshNotificationAlive(forceForeground = true)
             }
         }
     }
@@ -664,10 +875,10 @@ class SoundLapaPlaybackService : MediaSessionService() {
 
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                /* minBufferMs = */ 28_000,
-                /* maxBufferMs = */ 75_000,
-                /* bufferForPlaybackMs = */ 450,
-                /* bufferForPlaybackAfterRebufferMs = */ 1_200,
+                /* minBufferMs = */ 30_000,
+                /* maxBufferMs = */ 90_000,
+                /* bufferForPlaybackMs = */ 200,
+                /* bufferForPlaybackAfterRebufferMs = */ 750,
             )
             .setBackBuffer(/* backBufferDurationMs = */ 20_000, /* retainBackBufferFromKeyframe = */ false)
             .setPrioritizeTimeOverSizeThresholds(true)
@@ -683,6 +894,7 @@ class SoundLapaPlaybackService : MediaSessionService() {
             onResolutionStateChanged = { delta ->
                 if (delta > 0) {
                     activeNetworkResolutions.incrementAndGet()
+                    AudioPrefetchCache.setActivePlaybackBusy(true)
                 } else {
                     activeNetworkResolutions.updateAndGet { cur -> (cur - 1).coerceAtLeast(0) }
                 }
@@ -733,11 +945,17 @@ class SoundLapaPlaybackService : MediaSessionService() {
 
     /**
      * Synchronously stops, mutes, and clears every deck other than [exceptDeck] so two tracks
-     * can never overlap or echo at playback start.
+     * can never overlap or echo at playback start. Skips already-idle, empty decks to avoid
+     * blocking the main thread on ExoPlayer's internal looper during normal track switches.
      */
     private fun silenceStandbyDecksSync(exceptDeck: ExoPlayer? = activePlayer) {
         listOfNotNull(deckA, deckB).forEach { deck ->
             if (deck !== exceptDeck) {
+                val needsReset = deck.playbackState != Player.STATE_IDLE ||
+                    deck.mediaItemCount > 0 ||
+                    deck.playWhenReady ||
+                    deck.volume > 0.001f
+                if (!needsReset) return@forEach
                 runCatching {
                     deck.removeListener(activePlayerListener)
                     deck.volume = 0f
@@ -835,7 +1053,7 @@ class SoundLapaPlaybackService : MediaSessionService() {
 
                 if (incoming.playbackState != Player.STATE_READY) {
                     silenceStandbyDecksSync(exceptDeck = outgoing)
-                    outgoing.volume = 1f
+                    outgoing.volume = desiredPrimaryVolume()
                     fallbackApplyOnActive()
                     return@launch
                 }
@@ -861,8 +1079,7 @@ class SoundLapaPlaybackService : MediaSessionService() {
                 if (!isActive ||
                     myGeneration != crossfadeGeneration ||
                     clipAudioMuteOverride ||
-                    !outgoing.isPlaying ||
-                    outgoing.playbackState == Player.STATE_ENDED
+                    (!outgoing.isPlaying && !outgoing.playWhenReady)
                 ) {
                     silenceStandbyDecksSync(exceptDeck = outgoing)
                     outgoing.volume = desiredPrimaryVolume()
@@ -870,29 +1087,39 @@ class SoundLapaPlaybackService : MediaSessionService() {
                     return@launch
                 }
 
-                // 3. Start incoming track at zero volume before deck bridge swap
+                // 3. Switch active deck cleanly & attach listener BEFORE starting incoming playback
+                isTransitioningSwap = true
+                if (currentFocusMode != AudioFocusMode.MIX) {
+                    ensureAppAudioFocusRequested()
+                }
+                outgoing.removeListener(activePlayerListener)
+                outgoing.setAudioAttributes(attrs, /* handleAudioFocus = */ false)
+                incoming.setAudioAttributes(attrs, /* handleAudioFocus = */ false)
+                incoming.addListener(activePlayerListener)
                 incoming.volume = 0f
                 incoming.playWhenReady = true
                 incoming.play()
 
                 var primeWaitMs = 0L
-                while (isActive && myGeneration == crossfadeGeneration && !incoming.isPlaying && primeWaitMs < 120L) {
+                while (isActive && myGeneration == crossfadeGeneration && !incoming.isPlaying && primeWaitMs < 160L) {
                     delay(16L)
                     primeWaitMs += 16L
                 }
-                if (!isActive || myGeneration != crossfadeGeneration || clipAudioMuteOverride) return@launch
+                if (!isActive || myGeneration != crossfadeGeneration || clipAudioMuteOverride) {
+                    incoming.removeListener(activePlayerListener)
+                    outgoing.addListener(activePlayerListener)
+                    isTransitioningSwap = false
+                    return@launch
+                }
 
-                // 4. Switch active deck on MediaSession once incoming deck is already READY and playing
-                isTransitioningSwap = true
-                outgoing.removeListener(activePlayerListener)
-                outgoing.setAudioAttributes(attrs, /* handleAudioFocus = */ false)
-                incoming.setAudioAttributes(attrs, /* handleAudioFocus = */ false)
-                incoming.addListener(activePlayerListener)
                 activePlayer = incoming
                 standbyPlayer = outgoing
                 mediaSession?.player = incoming
                 swapped = true
                 isTransitioningSwap = false
+                lastPrefetchedTrackId = null
+                refreshNotificationAlive(forceForeground = true)
+                ensureSupervisorState(incoming)
 
                 onActiveDeckSwapped?.invoke(incoming.currentMediaItem?.mediaId ?: expectedIncomingId)
                 onDeckActivated(expectedIncomingId, true)
@@ -1091,6 +1318,7 @@ class SoundLapaPlaybackService : MediaSessionService() {
         supervisorJob = null
         serviceRecoveryJob?.cancel()
         serviceRecoveryJob = null
+        mainHandler.removeCallbacks(coalescedNotificationRefresh)
         activeNetworkResolutions.set(0)
         refreshWakeLocks()
         serviceScope.cancel()
@@ -1109,6 +1337,8 @@ class SoundLapaPlaybackService : MediaSessionService() {
     }
 
     companion object {
+        private const val PLAYBACK_NOTIFICATION_CHANNEL_ID = "soundlap_playback_channel"
+
         @Volatile
         private var activeInstance: SoundLapaPlaybackService? = null
 
@@ -1117,6 +1347,8 @@ class SoundLapaPlaybackService : MediaSessionService() {
 
         private val _audioFocusStatus = MutableStateFlow(AudioFocusUiStatus.IDLE)
         val audioFocusStatus: StateFlow<AudioFocusUiStatus> = _audioFocusStatus.asStateFlow()
+
+        fun isServiceRunning(): Boolean = activeInstance != null
 
         fun prepareCleanSingleDeckStart() {
             activeInstance?.prepareCleanSingleDeckStartSync()
@@ -1180,8 +1412,8 @@ private class SoundLapaMediaSourceFactory(
     private val sharedHttpFactory = DefaultHttpDataSource.Factory()
         .setAllowCrossProtocolRedirects(true)
         .setUserAgent(FullStreamResolver.DEFAULT_BROWSER_USER_AGENT)
-        .setConnectTimeoutMs(15_000)
-        .setReadTimeoutMs(30_000)
+        .setConnectTimeoutMs(10_000)
+        .setReadTimeoutMs(20_000)
 
     private val sharedDataSourceFactory = DefaultDataSource.Factory(context, sharedHttpFactory)
 
@@ -1354,8 +1586,8 @@ private class ResolvingCompositeMediaSource(
         val rawDataSourceFactory = if (resolved.headers.isNotEmpty()) {
             val httpFactory = DefaultHttpDataSource.Factory()
                 .setAllowCrossProtocolRedirects(true)
-                .setConnectTimeoutMs(15_000)
-                .setReadTimeoutMs(30_000)
+                .setConnectTimeoutMs(10_000)
+                .setReadTimeoutMs(20_000)
                 .setDefaultRequestProperties(resolved.headers)
             DefaultDataSource.Factory(context, httpFactory)
         } else {

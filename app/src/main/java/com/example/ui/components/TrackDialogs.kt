@@ -807,53 +807,67 @@ fun AddToPlaylistBottomSheet(
                     modifier = Modifier.padding(vertical = 12.dp),
                 )
             } else {
-                playlists.forEach { item ->
-                    val alreadyAdded = item.tracks.any { it.id == track.id }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(
-                                if (alreadyAdded) MaterialTheme.colorScheme.primary.copy(alpha = 0.10f)
-                                else Color.Transparent,
-                            )
-                            .clickable {
-                                if (alreadyAdded) {
-                                    haptics.tick()
-                                    onRemoveFromPlaylist(item.playlist.id)
-                                } else {
-                                    haptics.confirm()
-                                    onSelectPlaylist(item.playlist.id)
-                                }
-                            }
-                            .padding(horizontal = 10.dp, vertical = 12.dp)
-                            .testTag("playlist_toggle_${item.playlist.id}"),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(text = item.playlist.name, style = MaterialTheme.typography.titleSmall)
-                            Text(
-                                text = strings.tracksCountLabel(item.tracks.size),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                OptimizedPlaylistLazyColumn(
+                    scrollStateKey = "add_to_playlist_sheet_${track.id}",
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    items(
+                        items = playlists,
+                        key = { it.playlist.id },
+                        contentType = { "add_playlist_row" },
+                    ) { item ->
+                        val alreadyAdded = remember(item.tracks, track.id) {
+                            item.tracks.any { it.id == track.id }
                         }
                         Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(
+                                    if (alreadyAdded) MaterialTheme.colorScheme.primary.copy(alpha = 0.10f)
+                                    else Color.Transparent,
+                                )
+                                .clickable {
+                                    if (alreadyAdded) {
+                                        haptics.tick()
+                                        onRemoveFromPlaylist(item.playlist.id)
+                                    } else {
+                                        haptics.confirm()
+                                        onSelectPlaylist(item.playlist.id)
+                                    }
+                                }
+                                .padding(horizontal = 10.dp, vertical = 12.dp)
+                                .testTag("playlist_toggle_${item.playlist.id}"),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            Text(
-                                text = if (alreadyAdded) strings.removeLabel else strings.addLabel,
-                                style = MaterialTheme.typography.labelLarge,
-                                color = if (alreadyAdded) LiquidRose else MaterialTheme.colorScheme.primary,
-                            )
-                            Icon(
-                                imageVector = if (alreadyAdded) Icons.Rounded.CheckCircle else Icons.Rounded.AddCircleOutline,
-                                contentDescription = if (alreadyAdded) strings.removeLabel else strings.addLabel,
-                                tint = if (alreadyAdded) LiquidMint else MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(22.dp),
-                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(text = item.playlist.name, style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    text = strings.tracksCountLabel(item.tracks.size),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = if (alreadyAdded) strings.removeLabel else strings.addLabel,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (alreadyAdded) LiquidRose else MaterialTheme.colorScheme.primary,
+                                )
+                                Icon(
+                                    imageVector = if (alreadyAdded) Icons.Rounded.CheckCircle else Icons.Rounded.AddCircleOutline,
+                                    contentDescription = if (alreadyAdded) strings.removeLabel else strings.addLabel,
+                                    tint = if (alreadyAdded) LiquidMint else MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                            }
                         }
                     }
                 }
@@ -1644,7 +1658,8 @@ fun QueueBottomSheet(
                 val firstUpcomingQueueIdx = upcomingEntries.first().first
                 val lastUpcomingQueueIdx = upcomingEntries.last().first
 
-                LazyColumn(
+                OptimizedPlaylistLazyColumn(
+                    scrollStateKey = "queue_upcoming_list",
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(max = 380.dp)

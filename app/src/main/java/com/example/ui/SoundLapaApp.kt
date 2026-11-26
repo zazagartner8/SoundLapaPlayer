@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -60,13 +61,19 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.credentials.CredentialManager
@@ -84,8 +91,11 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import coil.imageLoader
 import coil.request.ImageRequest
+import coil.size.Precision
 import com.example.R
 import com.example.SoundLapaApplication
+import com.example.ui.cache.PlaylistVisualCache
+import com.example.data.local.AppThemeMode
 import com.example.data.local.LocalExplicitTrackIds
 import com.example.data.local.PlaylistEntity
 import com.example.data.local.TrackEntity
@@ -103,12 +113,14 @@ import com.example.ui.components.ImportPlaylistModalDialog
 import com.example.ui.components.LiquidBottomNavBar
 import com.example.ui.components.LiquidNavigationRail
 import com.example.ui.components.LocalHapticsConfig
+import com.example.ui.components.LocalOnTopBannerReady
 import com.example.ui.components.NetworkReconnectedBanner
 import com.example.ui.components.OfflineNetworkErrorBanner
 import com.example.ui.components.QueueBottomSheet
 import com.example.ui.components.StartupBootStage
 import com.example.ui.components.StartupLoadingOverlay
 import com.example.ui.components.StartupProgressState
+import com.example.ui.components.StartupReadinessEvaluator
 import com.example.ui.components.SystemUtilityTopBar
 import com.example.ui.components.TrackOptionsBottomSheet
 import com.example.ui.components.UploadTracksBottomSheet
@@ -135,10 +147,14 @@ import com.example.ui.screens.isEasterEggSearchQuery
 import com.example.ui.shaders.LocalBatterySaverEnabled
 import com.example.ui.shaders.LocalDataSaverEnabled
 import com.example.ui.shaders.LocalIsMainUiVisible
+import com.example.ui.shaders.LocalStartupArtworkTracker
+import com.example.ui.shaders.StartupArtworkTracker
 import com.example.ui.theme.LiquidRose
+import com.example.ui.theme.LocalIsAmoledTheme
 import com.example.ui.theme.LocalReducedMotion
 import com.example.ui.theme.SoundLapMotion
 import com.example.ui.theme.SoundLapaTheme
+import com.example.ui.theme.resolveCoverImageData
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.FirebaseFirestore
@@ -209,7 +225,8 @@ fun SoundLapaApp(
     if (user == null && !preAuthSettings.isGuestMode) {
         val scope = app.appScope
         SoundLapaTheme(
-            darkTheme = preAuthSettings.darkLiquidGlass,
+            darkTheme = preAuthSettings.themeMode.isDark,
+            amoledTheme = preAuthSettings.themeMode == AppThemeMode.AMOLED,
             accentColor = Color(preAuthSettings.accentColorArgb),
         ) {
             CompositionLocalProvider(
@@ -286,15 +303,8 @@ private fun SoundLapaAuthenticatedShell(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val homeState by viewModel.homeUiState.collectAsStateWithLifecycle()
-    val socialState by viewModel.socialState.collectAsStateWithLifecycle()
-    val lyricsState by viewModel.lyricsState.collectAsStateWithLifecycle()
-    val musicVideoState by viewModel.musicVideoState.collectAsStateWithLifecycle()
     val isPlayerExpanded by viewModel.isPlayerExpanded.collectAsStateWithLifecycle()
     val artistProfile by viewModel.artistProfileState.collectAsStateWithLifecycle()
-    val queueTracks by viewModel.playbackController.queueTracks.collectAsStateWithLifecycle()
-    val requestedLibrarySection by viewModel.requestedLibrarySection.collectAsStateWithLifecycle()
-    val showReconnectedBanner by viewModel.showReconnectedBanner.collectAsStateWithLifecycle()
-    val statsBackupState by viewModel.statsBackupState.collectAsStateWithLifecycle()
     val isInitialFeedSettled by viewModel.isInitialFeedSettled.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
@@ -328,15 +338,20 @@ private fun SoundLapaAuthenticatedShell(
     var isPlayerDragging by remember { mutableStateOf(false) }
 
     var isStartupReady by rememberSaveable { mutableStateOf(false) }
+    var isPopulatedHomeDrawn by remember { mutableStateOf(false) }
+    var isTopBannerReady by remember { mutableStateOf(false) }
+    var isStartupRingCompleted by remember { mutableStateOf(false) }
     var startupProgress by remember { mutableStateOf(StartupProgressState()) }
+    val startupArtworkTracker = remember { StartupArtworkTracker() }
     val latestUiState by rememberUpdatedState(state)
     val latestHomeState by rememberUpdatedState(homeState)
 
     LaunchedEffect(state.currentTrack?.id) {
         viewModel.clearMusicVideoForTrackChange(state.currentTrack?.id)
-        state.currentTrack?.let { currentTrack ->
-            viewModel.probeMusicVideoAvailability(currentTrack)
-        }
+        val currentTrack = state.currentTrack ?: return@LaunchedEffect
+        // Defer video availability probe so it never competes with audio start or initial UI frames
+        delay(450L)
+        viewModel.probeMusicVideoAvailability(currentTrack)
     }
 
     LaunchedEffect(pendingScrollToLyrics) {
@@ -347,87 +362,170 @@ private fun SoundLapaAuthenticatedShell(
     }
 
     LaunchedEffect(isStartupReady) {
-        if (isStartupReady) return@LaunchedEffect
+        if (isStartupReady) {
+            viewModel.markStartupUiUnlocked()
+            return@LaunchedEffect
+        }
 
-        // Stage 1 (0% -> 28%): Real local Room DB + preferences + PlaybackController hydration
+        val startupStartMs = SystemClock.elapsedRealtime()
+        fun remainingBudgetMs(stageCapMs: Long = StartupReadinessEvaluator.MAX_STARTUP_WAIT_MS): Long {
+            val elapsed = SystemClock.elapsedRealtime() - startupStartMs
+            val totalRemaining = (StartupReadinessEvaluator.MAX_STARTUP_WAIT_MS - elapsed).coerceAtLeast(0L)
+            return minOf(stageCapMs, totalRemaining)
+        }
+
+        // Stage 1 (10% -> 24%): Local Room DB + preferences + user profile hydration in parallel
         startupProgress = StartupProgressState(
-            progress = 0.14f,
+            progress = 0.10f,
             stage = StartupBootStage.INITIALIZING,
         )
-        withTimeoutOrNull(2500L) {
-            viewModel.isLocalLibraryHydrated.first { it }
+        coroutineScope {
+            val localHydration = async {
+                val budget = remainingBudgetMs(2500L)
+                if (budget > 0L) {
+                    withTimeoutOrNull(budget) {
+                        viewModel.isLocalLibraryHydrated.first { it }
+                    }
+                }
+            }
+            val profileHydration = async {
+                val budget = remainingBudgetMs(1600L)
+                if (budget > 0L) {
+                    withTimeoutOrNull(budget) {
+                        viewModel.isProfileHydrated.first { it }
+                    }
+                }
+            }
+            localHydration.await()
+            profileHydration.await()
         }
 
-        // Stage 2 (28% -> 68%): Real initial feed settlement (blocks until cold-start trending/recs are ready)
+        // Stage 2 (24% -> 46%): Wait for full visible Home sections (Quick Picks + Recommendations + Trending)
         startupProgress = StartupProgressState(
-            progress = 0.34f,
+            progress = 0.24f,
             stage = StartupBootStage.HYDRATING_FEED,
         )
-        withTimeoutOrNull(9000L) {
-            viewModel.isInitialFeedSettled.first { it }
+        val feedBudget = remainingBudgetMs(6500L)
+        if (feedBudget > 0L) {
+            withTimeoutOrNull(feedBudget) {
+                viewModel.isInitialFeedSettled.first { it }
+            }
         }
         startupProgress = StartupProgressState(
-            progress = 0.52f,
+            progress = 0.36f,
             stage = StartupBootStage.HYDRATING_FEED,
         )
-        val hasContentNow = latestHomeState.trendingCarousel.isNotEmpty() ||
-            latestHomeState.quickPickRows.isNotEmpty() ||
-            latestHomeState.filteredTracks.isNotEmpty()
-        if (!hasContentNow && latestUiState.isOnline) {
-            withTimeoutOrNull(3500L) {
-                viewModel.homeUiState.first {
-                    it.trendingCarousel.isNotEmpty() ||
-                        it.quickPickRows.isNotEmpty() ||
-                        it.filteredTracks.isNotEmpty() ||
-                        !it.isRefreshingTrending
+        val sectionsBudget = remainingBudgetMs(5500L)
+        if (sectionsBudget > 0L) {
+            withTimeoutOrNull(sectionsBudget) {
+                viewModel.homeUiState.first { home ->
+                    StartupReadinessEvaluator.isHomeSectionsReady(
+                        quickPicksCount = home.quickPickRows.size,
+                        recommendedCount = home.recommendedTracks.size,
+                        trendingCount = home.trendingCarousel.size,
+                        filteredCount = home.filteredTracks.size,
+                        isOnline = latestUiState.isOnline,
+                        isInitialFeedSettled = viewModel.isInitialFeedSettled.value,
+                        isRefreshingTrending = home.isRefreshingTrending,
+                        isRefreshingRecommendations = home.isRefreshingRecommendations,
+                        selectedFilter = home.selectedFilter,
+                        isSearchActive = home.isSearchActive,
+                    )
                 }
             }
         }
 
-        // Stage 3 (68% -> 98%): Pre-warm visible home cover art with tight 1.6s budget
+        // Stage 3 (46% -> 76%): Pre-warm ALL visible Home & mini-player artwork using exact Coil keys/sizes
         val snapshot = latestUiState
         val homeSnapshot = latestHomeState
-        val coverUrls = buildList {
-            homeSnapshot.quickPickRows.flatten().take(4).forEach { t ->
-                t.coverArtPath?.takeIf { it.isNotBlank() }?.let { add(it) }
-            }
-            homeSnapshot.trendingCarousel.take(4).forEach { t ->
-                t.coverArtPath?.takeIf { it.isNotBlank() }?.let { add(it) }
-            }
-            homeSnapshot.recommendedTracks.take(2).forEach { t ->
-                t.coverArtPath?.takeIf { it.isNotBlank() }?.let { add(it) }
-            }
-        }.distinct().take(8)
+        val dataSaver = snapshot.settings.dataSaverEnabled
+        val isOnline = snapshot.isOnline
 
-        startupProgress = StartupProgressState(
-            progress = 0.68f,
-            stage = StartupBootStage.WARMING_COVERS,
-            loadedCovers = 0,
-            totalCovers = coverUrls.size,
+        data class CoverWarmTarget(
+            val requestData: Any,
+            val sizePx: Int,
+            val memoryKey: String?,
+            val isOpaqueCover: Boolean = true,
         )
 
-        if (snapshot.isOnline && coverUrls.isNotEmpty()) {
+        val warmTargets = LinkedHashMap<String, CoverWarmTarget>()
+        fun addWarmTarget(rawPath: String?, targetSizePx: Int, isOpaqueCover: Boolean = true) {
+            val effectiveSize = if (dataSaver) minOf(targetSizePx, 360) else targetSizePx
+            val resolved = resolveCoverImageData(
+                rawPath = rawPath,
+                dataSaver = dataSaver,
+                useFallbackUrl = false,
+            ) ?: return
+            val sourceKey = resolved.toString()
+            if (!isOnline && (sourceKey.startsWith("http://", true) || sourceKey.startsWith("https://", true))) {
+                return
+            }
+            val memKey = if (effectiveSize <= 240) {
+                PlaylistVisualCache.canonicalThumbMemoryKey(sourceKey, effectiveSize)
+            } else {
+                null
+            }
+            val dedupKey = "${sourceKey}|$effectiveSize"
+            if (!warmTargets.containsKey(dedupKey)) {
+                warmTargets[dedupKey] = CoverWarmTarget(
+                    requestData = resolved,
+                    sizePx = effectiveSize,
+                    memoryKey = memKey,
+                    isOpaqueCover = isOpaqueCover,
+                )
+            }
+        }
+
+        homeSnapshot.quickPickRows.flatten().take(6).forEach { addWarmTarget(it.coverArtPath, 256) }
+        homeSnapshot.recommendedTracks.take(6).forEach { addWarmTarget(it.coverArtPath, 360) }
+        homeSnapshot.trendingCarousel.take(6).forEach { addWarmTarget(it.coverArtPath, 360) }
+        homeSnapshot.filteredTracks.take(5).forEach { addWarmTarget(it.coverArtPath, 224) }
+        snapshot.currentTrack?.let { addWarmTarget(it.coverArtPath, 220) }
+        snapshot.cloudSync.photoUrl?.takeIf { it.isNotBlank() }?.let { addWarmTarget(it, 128, isOpaqueCover = false) }
+
+        val targetsList = warmTargets.values.toList()
+        startupProgress = StartupProgressState(
+            progress = 0.46f,
+            stage = StartupBootStage.WARMING_COVERS,
+            loadedCovers = 0,
+            totalCovers = targetsList.size,
+        )
+
+        val prewarmBudget = remainingBudgetMs(4500L)
+        if (targetsList.isNotEmpty() && prewarmBudget > 0L) {
             val imageLoader = context.imageLoader
             val counter = AtomicInteger(0)
-            withTimeoutOrNull(1600L) {
+            withTimeoutOrNull(prewarmBudget) {
                 coroutineScope {
-                    coverUrls.map { url ->
+                    targetsList.map { target ->
                         async {
                             runCatching {
                                 imageLoader.execute(
                                     ImageRequest.Builder(context)
-                                        .data(url)
-                                        .size(256)
+                                        .data(target.requestData)
+                                        .size(target.sizePx)
+                                        .precision(
+                                            if (target.sizePx >= 480) Precision.EXACT else Precision.INEXACT,
+                                        )
+                                        .apply {
+                                            if (target.memoryKey != null) {
+                                                memoryCacheKey(target.memoryKey)
+                                            }
+                                            if (target.isOpaqueCover) {
+                                                bitmapConfig(android.graphics.Bitmap.Config.RGB_565)
+                                            }
+                                        }
+                                        .allowHardware(true)
                                         .build(),
                                 )
                             }
                             val done = counter.incrementAndGet()
-                            val fraction = 0.68f + 0.30f * (done.toFloat() / coverUrls.size.toFloat())
+                            val fraction = 0.46f + 0.30f * (done.toFloat() / targetsList.size.toFloat())
                             startupProgress = StartupProgressState(
-                                progress = fraction.coerceIn(0.68f, 0.98f),
+                                progress = fraction.coerceIn(0.46f, 0.76f),
                                 stage = StartupBootStage.WARMING_COVERS,
                                 loadedCovers = done,
-                                totalCovers = coverUrls.size,
+                                totalCovers = targetsList.size,
                             )
                         }
                     }.awaitAll()
@@ -435,15 +533,81 @@ private fun SoundLapaAuthenticatedShell(
             }
         }
 
-        // Stage 4 (100%): Ready
+        // Stage 4 (76% -> 96%): Strict visual render barrier within remaining 10s budget:
+        // Wait for TopBannerVideo first frame AND real populated Home draw pass AND all mounted visible AsyncImages.
+        startupProgress = StartupProgressState(
+            progress = 0.78f,
+            stage = StartupBootStage.WARMING_COVERS,
+            loadedCovers = targetsList.size,
+            totalCovers = targetsList.size,
+        )
+
+        val renderGateBudget = remainingBudgetMs()
+        if (renderGateBudget > 0L) {
+            withTimeoutOrNull(renderGateBudget) {
+                coroutineScope {
+                    val waitHomeDrawn = async {
+                        snapshotFlow { isPopulatedHomeDrawn }.first { it }
+                    }
+                    val waitBannerFirstFrame = async {
+                        snapshotFlow { isTopBannerReady || latestUiState.settings.batterySaverEnabled }.first { it }
+                    }
+                    waitHomeDrawn.await()
+                    waitBannerFirstFrame.await()
+                }
+            }
+        }
+
+        startupProgress = StartupProgressState(
+            progress = 0.84f,
+            stage = StartupBootStage.WARMING_COVERS,
+            loadedCovers = startupArtworkTracker.snapshot.value.settled,
+            totalCovers = maxOf(targetsList.size, startupArtworkTracker.snapshot.value.registered),
+        )
+
+        // Allow 2 real frames after populated Home draw so EVERY visible TrackCoverArtwork
+        // across Quick Picks, Recommendations, Trending, and For You has registered itself.
+        withFrameNanos { }
+        withFrameNanos { }
+
+        val coversRenderBudget = remainingBudgetMs()
+        if (coversRenderBudget > 0L) {
+            withTimeoutOrNull(coversRenderBudget) {
+                startupArtworkTracker.snapshot.first { artProgress ->
+                    if (artProgress.registered > 0) {
+                        val ratio = artProgress.settled.toFloat() / artProgress.registered.toFloat()
+                        val blended = (0.84f + 0.13f * ratio).coerceIn(0.84f, 0.97f)
+                        startupProgress = StartupProgressState(
+                            progress = blended,
+                            stage = StartupBootStage.WARMING_COVERS,
+                            loadedCovers = artProgress.settled,
+                            totalCovers = artProgress.registered,
+                        )
+                    }
+                    if (targetsList.isEmpty() && artProgress.registered == 0) {
+                        true
+                    } else {
+                        artProgress.allSettled
+                    }
+                }
+            }
+        }
+
+        // Stage 5 (97% -> 100%): Guarantee two fully drawn display frames with settled covers & banner
+        withFrameNanos { }
+        withFrameNanos { }
+
         startupProgress = StartupProgressState(
             progress = 1f,
             stage = StartupBootStage.READY,
-            loadedCovers = coverUrls.size,
-            totalCovers = coverUrls.size,
+            loadedCovers = maxOf(targetsList.size, startupArtworkTracker.snapshot.value.settled),
+            totalCovers = maxOf(targetsList.size, startupArtworkTracker.snapshot.value.registered),
         )
-        delay(100L)
+        withTimeoutOrNull(450L) {
+            snapshotFlow { isStartupRingCompleted }.first { it }
+        }
         isStartupReady = true
+        viewModel.markStartupUiUnlocked()
     }
 
     val notificationLauncher = rememberLauncherForActivityResult(
@@ -519,7 +683,8 @@ private fun SoundLapaAuthenticatedShell(
     }
 
     SoundLapaTheme(
-        darkTheme = state.settings.darkLiquidGlass,
+        darkTheme = state.settings.themeMode.isDark,
+        amoledTheme = state.settings.themeMode == AppThemeMode.AMOLED,
         accentColor = Color(state.settings.accentColorArgb),
     ) {
         CompositionLocalProvider(
@@ -528,6 +693,8 @@ private fun SoundLapaAuthenticatedShell(
             LocalDataSaverEnabled provides state.settings.dataSaverEnabled,
             LocalBatterySaverEnabled provides state.settings.batterySaverEnabled,
             LocalReducedMotion provides state.settings.batterySaverEnabled,
+            LocalStartupArtworkTracker provides if (!isStartupReady) startupArtworkTracker else null,
+            LocalOnTopBannerReady provides if (!isStartupReady) { { isTopBannerReady = true } } else null,
             LocalHapticsConfig provides HapticConfig(
                 enabled = state.settings.hapticsEnabled,
                 intensityPercent = state.settings.hapticIntensity,
@@ -590,8 +757,10 @@ private fun SoundLapaAuthenticatedShell(
                 }
             }
 
-            fun navigateToTab(tab: SoundLapaTab) {
-                haptics.tick()
+            fun navigateToTab(tab: SoundLapaTab, playHaptic: Boolean = true) {
+                if (playHaptic) {
+                    haptics.tick()
+                }
                 if (artistProfile.isVisible) {
                     viewModel.closeArtistProfile()
                 }
@@ -664,44 +833,36 @@ private fun SoundLapaAuthenticatedShell(
                     (changelogTransition.currentState && changelogTransition.targetState && changelogTransition.isIdle) ||
                     (easterEggTransition.currentState && easterEggTransition.targetState && easterEggTransition.isIdle)
 
+            val currentNavigateToTab by rememberUpdatedState<(SoundLapaTab) -> Unit> { tab ->
+                navigateToTab(tab, playHaptic = false)
+            }
+            val stableOnSelectTab = remember { { tab: SoundLapaTab -> currentNavigateToTab(tab) } }
+
             val coverAccentTarget = state.currentTrack?.let { Color(it.accentColorHex) } ?: MaterialTheme.colorScheme.primary
-            val animatedCoverAccent by androidx.compose.animation.animateColorAsState(
-                targetValue = coverAccentTarget,
-                animationSpec = tween(durationMillis = 650),
-                label = "mainShellCoverTint",
-            )
             val isDarkShell = MaterialTheme.colorScheme.background.luminance() < 0.5f
+            val isAmoledShell = LocalIsAmoledTheme.current
+
+            val density = LocalDensity.current
+            var isSharedPlayerMorphing by remember { mutableStateOf(false) }
+            var bottomNavHeightPx by remember { mutableIntStateOf(0) }
+            var railWidthPx by remember { mutableIntStateOf(0) }
+            var useRailLayout by remember { mutableStateOf(false) }
+            val isPlayerMorphing = isSharedPlayerMorphing ||
+                playerTransition.currentState != playerTransition.targetState
+            val isMainScreenCovered = overlayCovered ||
+                (!isPlayerDragging && !isPlayerMorphing && playerTransition.currentState && playerTransition.targetState && playerTransition.isIdle)
 
             Surface(
                 modifier = Modifier.fillMaxSize(),
                 color = MaterialTheme.colorScheme.background,
                 contentColor = MaterialTheme.colorScheme.onBackground,
             ) {
-                SharedTransitionLayout {
-                    val isPlayerMorphing = this@SharedTransitionLayout.isTransitionActive ||
-                        playerTransition.currentState != playerTransition.targetState
-                    val isMainScreenCovered = overlayCovered ||
-                        (!isPlayerDragging && !isPlayerMorphing && playerTransition.currentState && playerTransition.targetState && playerTransition.isIdle)
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .then(
-                            if (!isPlaylistDetailOpen && !isMainScreenCovered) {
-                                Modifier.background(
-                                    androidx.compose.ui.graphics.Brush.radialGradient(
-                                        colors = listOf(
-                                            animatedCoverAccent.copy(alpha = if (isDarkShell) 0.14f else 0.08f),
-                                            Color.Transparent,
-                                        ),
-                                        center = androidx.compose.ui.geometry.Offset(540f, 1750f),
-                                        radius = 1150f,
-                                    ),
-                                )
-                            } else {
-                                Modifier
-                            },
-                        ),
-                ) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    ShellCoverAccentBackdrop(
+                        targetColor = coverAccentTarget,
+                        isDark = isDarkShell,
+                        visible = !isPlaylistDetailOpen && !isMainScreenCovered && !isAmoledShell,
+                    )
                 CompositionLocalProvider(LocalIsMainUiVisible provides !isMainScreenCovered) {
                 BoxWithConstraints(
                 modifier = Modifier
@@ -713,16 +874,25 @@ private fun SoundLapaAuthenticatedShell(
                     },
             ) {
                 val useRail = maxWidth >= 700.dp
+                LaunchedEffect(useRail) {
+                    useRailLayout = useRail
+                    if (useRail) {
+                        bottomNavHeightPx = 0
+                    } else {
+                        railWidthPx = 0
+                    }
+                }
                 val bottomOverlaySpace = if (useRail) 108.dp else 178.dp
 
                 Row(modifier = Modifier.fillMaxSize()) {
                     if (useRail) {
                         LiquidNavigationRail(
                             selectedTab = selectedTab,
-                            onSelectTab = ::navigateToTab,
+                            onSelectTab = stableOnSelectTab,
                             modifier = Modifier
                                 .fillMaxHeight()
-                                .windowInsetsPadding(WindowInsets.statusBars),
+                                .windowInsetsPadding(WindowInsets.statusBars)
+                                .onSizeChanged { railWidthPx = it.width },
                         )
                     }
 
@@ -874,6 +1044,9 @@ private fun SoundLapaAuthenticatedShell(
                                         onOpenTrackOptions = { optionsMenuTarget = TrackOptionsMenuTarget(it) },
                                         bottomContentPadding = bottomOverlaySpace,
                                         isInitialFeedSettled = isInitialFeedSettled,
+                                        onPopulatedContentLaidOut = {
+                                            isPopulatedHomeDrawn = true
+                                        },
                                     )
                                 }
 
@@ -916,6 +1089,8 @@ private fun SoundLapaAuthenticatedShell(
                                 }
 
                                 composable<LibraryRoute> {
+                                    val requestedLibrarySection by viewModel.requestedLibrarySection.collectAsStateWithLifecycle()
+                                    val statsBackupState by viewModel.statsBackupState.collectAsStateWithLifecycle()
                                     LibraryScreen(
                                         state = state,
                                         requestedSection = requestedLibrarySection,
@@ -1106,68 +1281,84 @@ private fun SoundLapaAuthenticatedShell(
                             )
                         }
 
-                        Column(
-                            modifier = Modifier.align(Alignment.BottomCenter),
-                        ) {
-                            AnimatedVisibility(
-                                visible = !playerTransition.targetState && !isMainScreenCovered && state.currentTrack != null,
-                                enter = slideInVertically(
-                                    initialOffsetY = { it / 2 },
-                                    animationSpec = SoundLapMotion.spatialDefault(),
-                                ) + fadeIn(animationSpec = SoundLapMotion.effectsFast()),
-                                exit = slideOutVertically(
-                                    targetOffsetY = { it / 2 },
-                                    animationSpec = SoundLapMotion.spatialFast(),
-                                ) + fadeOut(animationSpec = SoundLapMotion.effectsFast()),
-                            ) {
-                                FloatingMiniPlayer(
-                                    track = state.currentTrack,
-                                    isPlaying = state.playback.isPlaying,
-                                    positionFlow = viewModel.playbackPositionMs,
-                                    durationMs = state.playback.durationMs.takeIf { it > 0L }
-                                        ?: state.currentTrack?.durationMs ?: 0L,
-                                    onPrevious = {
-                                        haptics.tap()
-                                        viewModel.playbackController.skipPrevious()
-                                    },
-                                    onTogglePlayPause = {
-                                        haptics.tap()
-                                        ensureNotificationPermissionOnce()
-                                        val current = state.currentTrack
-                                        if (current != null &&
-                                            (state.playback.currentTrackId == null ||
-                                                !viewModel.playbackController.isTrackActiveInController(current.id))
-                                        ) {
-                                            viewModel.playOrToggleTrack(current)
-                                        } else {
-                                            viewModel.playbackController.togglePlayPause(current)
-                                        }
-                                    },
-                                    onNext = {
-                                        haptics.tap()
-                                        viewModel.playbackController.skipNext()
-                                    },
-                                    onExpand = {
-                                        haptics.tick()
-                                        viewModel.setPlayerExpanded(true)
-                                    },
-                                    sharedTransitionScope = this@SharedTransitionLayout,
-                                    animatedVisibilityScope = this@AnimatedVisibility,
-                                    modifier = Modifier.padding(bottom = if (useRail) 14.dp else 4.dp),
-                                )
-                            }
-
-                            if (!useRail) {
-                                LiquidBottomNavBar(
-                                    selectedTab = selectedTab,
-                                    onSelectTab = ::navigateToTab,
-                                )
-                            }
+                        if (!useRail) {
+                            LiquidBottomNavBar(
+                                selectedTab = selectedTab,
+                                onSelectTab = stableOnSelectTab,
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .onSizeChanged { bottomNavHeightPx = it.height },
+                            )
                         }
                     }
                 }
             }
                 }
+
+            // Isolated SharedTransitionLayout ONLY for FloatingMiniPlayer <-> NowPlayingSheet
+            // so NavHost & all LazyColumns stay outside LookaheadScope (eliminates 2x layout passes).
+            SharedTransitionLayout(modifier = Modifier.fillMaxSize()) {
+                val sharedActive = this@SharedTransitionLayout.isTransitionActive
+                LaunchedEffect(sharedActive) {
+                    isSharedPlayerMorphing = sharedActive
+                }
+
+                Box(modifier = Modifier.fillMaxSize()) {
+                    val miniStartPad = with(density) { railWidthPx.toDp() }
+                    val miniBottomPad = if (useRailLayout) {
+                        14.dp
+                    } else {
+                        with(density) { bottomNavHeightPx.toDp() } + 4.dp
+                    }
+                    AnimatedVisibility(
+                        visible = !playerTransition.targetState && !isMainScreenCovered && state.currentTrack != null,
+                        enter = slideInVertically(
+                            initialOffsetY = { it / 2 },
+                            animationSpec = SoundLapMotion.spatialDefault(),
+                        ) + fadeIn(animationSpec = SoundLapMotion.effectsFast()),
+                        exit = slideOutVertically(
+                            targetOffsetY = { it / 2 },
+                            animationSpec = SoundLapMotion.spatialFast(),
+                        ) + fadeOut(animationSpec = SoundLapMotion.effectsFast()),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(start = miniStartPad, bottom = miniBottomPad),
+                    ) {
+                        FloatingMiniPlayer(
+                            track = state.currentTrack,
+                            isPlaying = state.playback.isPlaying,
+                            positionFlow = viewModel.playbackPositionMs,
+                            durationMs = state.playback.durationMs.takeIf { it > 0L }
+                                ?: state.currentTrack?.durationMs ?: 0L,
+                            onPrevious = {
+                                haptics.tap()
+                                viewModel.playbackController.skipPrevious()
+                            },
+                            onTogglePlayPause = {
+                                haptics.tap()
+                                ensureNotificationPermissionOnce()
+                                val current = state.currentTrack
+                                if (current != null &&
+                                    (state.playback.currentTrackId == null ||
+                                        !viewModel.playbackController.isTrackActiveInController(current.id))
+                                ) {
+                                    viewModel.playOrToggleTrack(current)
+                                } else {
+                                    viewModel.playbackController.togglePlayPause(current)
+                                }
+                            },
+                            onNext = {
+                                haptics.tap()
+                                viewModel.playbackController.skipNext()
+                            },
+                            onExpand = {
+                                haptics.tick()
+                                viewModel.setPlayerExpanded(true)
+                            },
+                            sharedTransitionScope = this@SharedTransitionLayout,
+                            animatedVisibilityScope = this@AnimatedVisibility,
+                        )
+                    }
 
             // Full-Screen Now Playing Sheet with continuous shared transition morph
             AnimatedVisibility(
@@ -1176,6 +1367,9 @@ private fun SoundLapaAuthenticatedShell(
                 exit = fadeOut(animationSpec = tween(190)),
             ) {
                 CompositionLocalProvider(LocalIsMainUiVisible provides !playerCovered) {
+                val lyricsState by viewModel.lyricsState.collectAsStateWithLifecycle()
+                val musicVideoState by viewModel.musicVideoState.collectAsStateWithLifecycle()
+                val queueTracks by viewModel.playbackController.queueTracks.collectAsStateWithLifecycle()
                 state.currentTrack?.let { track ->
                     val isInPlaylist = remember(state.playlists, track.id) {
                         state.playlists.any { pl ->
@@ -1243,6 +1437,8 @@ private fun SoundLapaAuthenticatedShell(
                 }
                 }
             }
+                }
+            }
 
             // Full-Screen Settings Page with Material Expressive spring slide
             AnimatedVisibility(
@@ -1256,6 +1452,7 @@ private fun SoundLapaAuthenticatedShell(
                     animationSpec = SoundLapMotion.spatialFast(),
                 ) + fadeOut(animationSpec = SoundLapMotion.effectsFast()),
             ) {
+                val statsBackupState by viewModel.statsBackupState.collectAsStateWithLifecycle()
                 val appPrefs = app.preferences
                 val activityContext = remember(context) { context.findActivity() ?: context }
                 val credentialManager = remember(activityContext) { CredentialManager.create(activityContext) }
@@ -1277,6 +1474,7 @@ private fun SoundLapaAuthenticatedShell(
                     onSelectLanguage = viewModel::setAppLanguage,
                     onSelectAccentColor = viewModel::setAccentColorArgb,
                     onToggleDarkTheme = viewModel::setDarkLiquidGlass,
+                    onSelectThemeMode = viewModel::setThemeMode,
                     onToggleSmoothTransition = viewModel::setSmoothTransitionEnabled,
                     onChangeSmoothTransitionDuration = viewModel::setSmoothTransitionDurationSec,
                     onToggleHaptics = viewModel::setHapticsEnabled,
@@ -1447,6 +1645,8 @@ private fun SoundLapaAuthenticatedShell(
                     animationSpec = SoundLapMotion.spatialFast(),
                 ) + fadeOut(animationSpec = SoundLapMotion.effectsFast()),
             ) {
+                val socialState by viewModel.socialState.collectAsStateWithLifecycle()
+                val statsBackupState by viewModel.statsBackupState.collectAsStateWithLifecycle()
                 UserProfileAndFriendsScreen(
                     isSignedIn = !state.cloudSync.isGuest,
                     currentUid = state.cloudSync.userId,
@@ -1540,6 +1740,7 @@ private fun SoundLapaAuthenticatedShell(
             ) {
                 StartupLoadingOverlay(
                     state = startupProgress,
+                    onReachedFullProgress = { isStartupRingCompleted = true },
                 )
             }
 
@@ -1560,26 +1761,13 @@ private fun SoundLapaAuthenticatedShell(
                 )
             }
 
-            AnimatedVisibility(
-                visible = showReconnectedBanner,
-                enter = slideInVertically(
-                    initialOffsetY = { -it },
-                    animationSpec = SoundLapMotion.spatialBouncy(),
-                ) + fadeIn(animationSpec = SoundLapMotion.effectsFast()),
-                exit = slideOutVertically(
-                    targetOffsetY = { -it },
-                    animationSpec = SoundLapMotion.spatialFast(),
-                ) + fadeOut(animationSpec = SoundLapMotion.effectsFast()),
+            ReconnectedBannerOverlay(
+                viewModel = viewModel,
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .windowInsetsPadding(WindowInsets.statusBars)
                     .padding(top = 6.dp),
-            ) {
-                NetworkReconnectedBanner(
-                    onDismiss = viewModel::dismissReconnectedBanner,
-                )
-            }
-                }
+            )
                 }
             }
 
@@ -1786,6 +1974,7 @@ private fun SoundLapaAuthenticatedShell(
         }
 
         if (showQueueSheet) {
+            val queueTracks by viewModel.playbackController.queueTracks.collectAsStateWithLifecycle()
             val activeQueue = queueTracks.ifEmpty { state.tracks }
             QueueBottomSheet(
                 queueTracks = activeQueue,
@@ -1908,3 +2097,68 @@ private fun SoundLapaAuthenticatedShell(
         }
     }
 }
+
+/**
+ * Isolated leaf composable for the ambient radial cover tint behind the main shell.
+ * Reading [animateColorAsState] inside [Modifier.drawBehind] keeps every animation frame strictly
+ * in the draw phase — zero root-shell recompositions when switching tracks.
+ */
+@Composable
+private fun ShellCoverAccentBackdrop(
+    targetColor: Color,
+    isDark: Boolean,
+    visible: Boolean,
+) {
+    if (!visible) return
+    val animatedColorState = androidx.compose.animation.animateColorAsState(
+        targetValue = targetColor,
+        animationSpec = tween(durationMillis = 650),
+        label = "mainShellCoverTint",
+    )
+    val alpha = if (isDark) 0.14f else 0.08f
+    Spacer(
+        modifier = Modifier
+            .fillMaxSize()
+            .drawBehind {
+                drawRect(
+                    brush = androidx.compose.ui.graphics.Brush.radialGradient(
+                        colors = listOf(
+                            animatedColorState.value.copy(alpha = alpha),
+                            Color.Transparent,
+                        ),
+                        center = androidx.compose.ui.geometry.Offset(540f, 1750f),
+                        radius = 1150f,
+                    ),
+                )
+            },
+    )
+}
+
+/**
+ * Isolated leaf overlay for the network-reconnected banner so connectivity state transitions
+ * never trigger recomposition of the entire app shell.
+ */
+@Composable
+private fun ReconnectedBannerOverlay(
+    viewModel: SoundLapaViewModel,
+    modifier: Modifier = Modifier,
+) {
+    val showReconnectedBanner by viewModel.showReconnectedBanner.collectAsStateWithLifecycle()
+    AnimatedVisibility(
+        visible = showReconnectedBanner,
+        enter = slideInVertically(
+            initialOffsetY = { -it },
+            animationSpec = SoundLapMotion.spatialBouncy(),
+        ) + fadeIn(animationSpec = SoundLapMotion.effectsFast()),
+        exit = slideOutVertically(
+            targetOffsetY = { -it },
+            animationSpec = SoundLapMotion.spatialFast(),
+        ) + fadeOut(animationSpec = SoundLapMotion.effectsFast()),
+        modifier = modifier,
+    ) {
+        NetworkReconnectedBanner(
+            onDismiss = viewModel::dismissReconnectedBanner,
+        )
+    }
+}
+

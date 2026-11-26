@@ -33,6 +33,20 @@ enum class AudioFocusMode {
     }
 }
 
+enum class AppThemeMode {
+    LIGHT,
+    DARK,
+    AMOLED;
+
+    val isDark: Boolean get() = this != LIGHT
+
+    companion object {
+        fun fromRaw(raw: String?, fallbackDark: Boolean = true): AppThemeMode =
+            entries.find { it.name.equals(raw?.trim(), ignoreCase = true) }
+                ?: if (fallbackDark) DARK else LIGHT
+    }
+}
+
 @Immutable
 @Serializable
 data class ListeningHistoryEntry(
@@ -73,6 +87,7 @@ data class SoundLapaSettings(
     val autoUploadFolderName: String? = null,
     val autoCacheOnPlay: Boolean = true,
     val darkLiquidGlass: Boolean = true,
+    val themeMode: AppThemeMode = if (darkLiquidGlass) AppThemeMode.DARK else AppThemeMode.LIGHT,
     val lastSyncTimestamp: Long = 0L,
     val lastPlayedTrackId: String? = null,
     val lastPlayedPositionMs: Long = 0L,
@@ -118,6 +133,7 @@ class SoundLapaPreferences(private val context: Context) {
         val AUTO_UPLOAD_FOLDER_NAME = stringPreferencesKey("auto_upload_folder_name")
         val AUTO_CACHE_ON_PLAY = booleanPreferencesKey("auto_cache_on_play")
         val DARK_LIQUID_GLASS = booleanPreferencesKey("dark_liquid_glass")
+        val THEME_MODE = stringPreferencesKey("theme_mode")
         val LAST_SYNC_TIMESTAMP = longPreferencesKey("last_sync_timestamp")
         val LAST_PLAYED_TRACK_ID = stringPreferencesKey("last_played_track_id")
         val LAST_PLAYED_POSITION_MS = longPreferencesKey("last_played_position_ms")
@@ -179,12 +195,15 @@ class SoundLapaPreferences(private val context: Context) {
                 syncPrefs.edit().putBoolean("default_purple_theme_v1", true).apply()
             }
         }
+        val savedDark = syncPrefs.getBoolean("dark_liquid_glass", true)
+        val savedThemeMode = AppThemeMode.fromRaw(syncPrefs.getString("theme_mode", null), fallbackDark = savedDark)
         return SoundLapaSettings(
             autoUploadEnabled = syncPrefs.getBoolean("auto_upload_enabled", true),
             autoUploadTreeUri = syncPrefs.getString("auto_upload_tree_uri", null),
             autoUploadFolderName = syncPrefs.getString("auto_upload_folder_name", null),
             autoCacheOnPlay = syncPrefs.getBoolean("auto_cache_on_play", true),
-            darkLiquidGlass = syncPrefs.getBoolean("dark_liquid_glass", true),
+            darkLiquidGlass = savedThemeMode.isDark,
+            themeMode = savedThemeMode,
             lastSyncTimestamp = syncPrefs.getLong("last_sync_timestamp", 0L),
             lastPlayedTrackId = syncPrefs.getString("last_played_track_id", null),
             lastPlayedPositionMs = syncPrefs.getLong("last_played_position_ms", 0L),
@@ -361,14 +380,18 @@ class SoundLapaPreferences(private val context: Context) {
         updatedAtMs: Long,
         batterySaverEnabled: Boolean = false,
         audioFocusMode: String = AudioFocusMode.PAUSE.name,
+        themeMode: String? = null,
     ) {
         val clampedDur = smoothTransitionDurationSec.coerceIn(1, 10)
         val clampedHaptic = hapticIntensity.coerceIn(10, 100)
         val parsedFocus = AudioFocusMode.fromRaw(audioFocusMode)
+        val parsedThemeMode = AppThemeMode.fromRaw(themeMode, fallbackDark = darkLiquidGlass)
+        val resolvedDark = parsedThemeMode.isDark
         updateSync({
             it.copy(
                 appLanguage = appLanguage,
-                darkLiquidGlass = darkLiquidGlass,
+                darkLiquidGlass = resolvedDark,
+                themeMode = parsedThemeMode,
                 accentColorArgb = accentColorArgb,
                 smoothTransitionEnabled = smoothTransitionEnabled,
                 smoothTransitionDurationSec = clampedDur,
@@ -383,7 +406,8 @@ class SoundLapaPreferences(private val context: Context) {
             )
         }) {
             putString("app_language", appLanguage)
-            putBoolean("dark_liquid_glass", darkLiquidGlass)
+            putBoolean("dark_liquid_glass", resolvedDark)
+            putString("theme_mode", parsedThemeMode.name)
             putLong("accent_color_argb", accentColorArgb)
             putBoolean("smooth_transition_enabled", smoothTransitionEnabled)
             putInt("smooth_transition_duration_sec", clampedDur)
@@ -398,7 +422,8 @@ class SoundLapaPreferences(private val context: Context) {
         }
         context.soundLapaDataStore.edit { prefs ->
             prefs[Keys.APP_LANGUAGE] = appLanguage
-            prefs[Keys.DARK_LIQUID_GLASS] = darkLiquidGlass
+            prefs[Keys.DARK_LIQUID_GLASS] = resolvedDark
+            prefs[Keys.THEME_MODE] = parsedThemeMode.name
             prefs[Keys.ACCENT_COLOR_ARGB] = accentColorArgb
             prefs[Keys.SMOOTH_TRANSITION_ENABLED] = smoothTransitionEnabled
             prefs[Keys.SMOOTH_TRANSITION_DURATION_SEC] = clampedDur
@@ -460,16 +485,22 @@ class SoundLapaPreferences(private val context: Context) {
         }
     }
 
-    suspend fun setDarkLiquidGlass(dark: Boolean) {
+    suspend fun setThemeMode(mode: AppThemeMode) {
         val now = System.currentTimeMillis()
-        updateSync({ it.copy(darkLiquidGlass = dark, settingsUpdatedAtMs = now) }) {
-            putBoolean("dark_liquid_glass", dark)
+        updateSync({ it.copy(themeMode = mode, darkLiquidGlass = mode.isDark, settingsUpdatedAtMs = now) }) {
+            putString("theme_mode", mode.name)
+            putBoolean("dark_liquid_glass", mode.isDark)
             putLong("settings_updated_at_ms", now)
         }
         context.soundLapaDataStore.edit {
-            it[Keys.DARK_LIQUID_GLASS] = dark
+            it[Keys.THEME_MODE] = mode.name
+            it[Keys.DARK_LIQUID_GLASS] = mode.isDark
             it[Keys.SETTINGS_UPDATED_AT_MS] = now
         }
+    }
+
+    suspend fun setDarkLiquidGlass(dark: Boolean) {
+        setThemeMode(if (dark) AppThemeMode.DARK else AppThemeMode.LIGHT)
     }
 
     suspend fun setAppLanguage(languageCode: String) {

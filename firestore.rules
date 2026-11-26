@@ -71,7 +71,7 @@ service cloud.firestore {
     function isValidUserSettings(s) {
       return s is map &&
         s.keys().hasOnly([
-          'appLanguage', 'darkLiquidGlass', 'accentColorArgb',
+          'appLanguage', 'darkLiquidGlass', 'themeMode', 'accentColorArgb',
           'smoothTransitionEnabled', 'smoothTransitionDurationSec',
           'hapticsEnabled', 'hapticIntensity',
           'autoCacheOnPlay', 'dataSaverEnabled', 'autoUploadEnabled',
@@ -80,6 +80,7 @@ service cloud.firestore {
         ]) &&
         (!('appLanguage' in s) || (s.appLanguage is string && s.appLanguage.size() >= 2 && s.appLanguage.size() <= 10)) &&
         (!('darkLiquidGlass' in s) || s.darkLiquidGlass is bool) &&
+        (!('themeMode' in s) || (s.themeMode is string && s.themeMode in ['LIGHT', 'DARK', 'AMOLED'])) &&
         (!('accentColorArgb' in s) || s.accentColorArgb is int) &&
         (!('smoothTransitionEnabled' in s) || s.smoothTransitionEnabled is bool) &&
         (!('smoothTransitionDurationSec' in s) || (s.smoothTransitionDurationSec is int && s.smoothTransitionDurationSec >= 1 && s.smoothTransitionDurationSec <= 10)) &&

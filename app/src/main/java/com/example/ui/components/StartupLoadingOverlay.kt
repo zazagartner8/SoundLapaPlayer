@@ -69,6 +69,51 @@ data class StartupProgressState(
 }
 
 /**
+ * Single source of truth for deciding whether the visible Home sections are populated enough
+ * to proceed to the final startup render barrier (capped at [MAX_STARTUP_WAIT_MS]).
+ */
+object StartupReadinessEvaluator {
+    const val MAX_STARTUP_WAIT_MS: Long = 10_000L
+
+    fun isHomeSectionsReady(
+        quickPicksCount: Int,
+        recommendedCount: Int,
+        trendingCount: Int,
+        filteredCount: Int,
+        isOnline: Boolean,
+        isInitialFeedSettled: Boolean,
+        isRefreshingTrending: Boolean,
+        isRefreshingRecommendations: Boolean,
+        selectedFilter: String = "Все",
+        isSearchActive: Boolean = false,
+    ): Boolean {
+        val hasAnyContent = quickPicksCount > 0 ||
+            recommendedCount > 0 ||
+            trendingCount > 0 ||
+            filteredCount > 0
+
+        if (isSearchActive || selectedFilter != "Все") {
+            return filteredCount > 0 || (isInitialFeedSettled && !isRefreshingTrending)
+        }
+
+        val hasAllPrimaryBlocks = quickPicksCount > 0 &&
+            recommendedCount > 0 &&
+            trendingCount > 0
+
+        if (hasAllPrimaryBlocks) return true
+
+        if (!isOnline) {
+            return isInitialFeedSettled && (hasAnyContent || !isRefreshingTrending)
+        }
+
+        return isInitialFeedSettled &&
+            !isRefreshingTrending &&
+            !isRefreshingRecommendations &&
+            hasAnyContent
+    }
+}
+
+/**
  * Minimalist Material Design 3 startup screen featuring the official SoundLap app logo
  * centered inside a determinate circular progress ring with expressive spring motion.
  */
@@ -76,6 +121,7 @@ data class StartupProgressState(
 fun StartupLoadingOverlay(
     state: StartupProgressState,
     modifier: Modifier = Modifier,
+    onReachedFullProgress: () -> Unit = {},
 ) {
     val strings = LocalAppStrings.current
     val colorScheme = MaterialTheme.colorScheme
@@ -97,10 +143,20 @@ fun StartupLoadingOverlay(
 
     val animatedProgress by animateFloatAsState(
         targetValue = state.progress.coerceIn(0.04f, 1f),
-        animationSpec = SoundLapMotion.spatialGentle(),
+        animationSpec = if (state.stage == StartupBootStage.READY) {
+            tween(durationMillis = 240)
+        } else {
+            SoundLapMotion.spatialDefault()
+        },
         label = "m3_startup_ring_progress",
     )
     val displayPercent = (animatedProgress * 100f).roundToInt().coerceIn(0, 100)
+
+    LaunchedEffect(state.stage, animatedProgress) {
+        if (state.stage == StartupBootStage.READY && animatedProgress >= 0.992f) {
+            onReachedFullProgress()
+        }
+    }
 
     val logoPulseScale = if (reducedMotion) {
         1f

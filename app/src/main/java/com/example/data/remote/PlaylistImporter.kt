@@ -734,7 +734,7 @@ class PlaylistImporter(
 
     companion object {
         const val MAX_PLAYLIST_FILE_BYTES = 12 * 1024 * 1024
-        const val MAX_IMPORT_TRACKS = 500
+        const val MAX_IMPORT_TRACKS = 1500
         const val EAGER_IMPORT_RESOLUTION_LIMIT = 10
         const val IMPORT_SEMAPHORE_CONCURRENCY = 12
         const val IMPORT_PER_TRACK_TIMEOUT_MS = 4500L

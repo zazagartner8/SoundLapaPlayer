@@ -49,7 +49,7 @@ class ExampleRobolectricTest {
     assertFalse(SoundLapaSettings().isGuestMode)
     assertFalse(SoundLapaSettings().batterySaverEnabled)
     assertEquals(com.example.data.local.AudioFocusMode.PAUSE, SoundLapaSettings().audioFocusMode)
-    assertEquals("3.4.2", BuildConfig.VERSION_NAME)
+    assertEquals("3.4.4", BuildConfig.VERSION_NAME)
     assertNotNull(HomeRoute)
 
     val ru = stringsForLanguage("ru")
@@ -57,9 +57,9 @@ class ExampleRobolectricTest {
     assertEquals("Лайкнутые", ru.favoritesTab)
     assertEquals("Загруженные треки", ru.myTracksTab)
     assertEquals("Сингл", ru.singleReleaseLabel)
-    assertTrue(ru.aboutWhatsNewTitle.contains("3.4.2"))
-    assertTrue(stringsForLanguage("en").aboutWhatsNewTitle.contains("3.4.2"))
-    assertTrue(stringsForLanguage("it").aboutWhatsNewTitle.contains("3.4.2"))
+    assertTrue(ru.aboutWhatsNewTitle.contains("3.4.4"))
+    assertTrue(stringsForLanguage("en").aboutWhatsNewTitle.contains("3.4.4"))
+    assertTrue(stringsForLanguage("it").aboutWhatsNewTitle.contains("3.4.4"))
     assertTrue(ru.confirmDeleteTitle.isNotBlank())
     assertTrue(ru.deleteConfirmAction.isNotBlank())
     assertTrue(ru.artistSearchProfileSubtitle.isNotBlank())
@@ -511,7 +511,7 @@ class ExampleRobolectricTest {
     )
     assertEquals("Виброотклик", ru.settingsHapticsSection)
     assertEquals("Экономия трафика", ru.settingsDataSaverSection)
-    assertEquals("Для разработчика", ru.settingsDeveloperSection)
+    assertEquals("Для разработчика и админов", ru.settingsDeveloperSection)
     assertEquals("Репорты", ru.settingsDeveloperReportsTitle)
     assertEquals("Войти как гость", ru.authContinueAsGuest)
     assertTrue(ru.authGuestWarningMessage.contains("Google"))
@@ -950,12 +950,12 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `v3_4_2 strings changelog and clip audio labels are populated across languages`() {
+  fun `v3_4_4 strings changelog listening duration formatting and clip audio labels are populated across languages`() {
     listOf("ru", "en", "it").forEach { code ->
       val s = stringsForLanguage(code)
-      assertEquals("v3.4.2", s.changelog.versions.first().version)
+      assertEquals("v3.4.4", s.changelog.versions.first().version)
       assertTrue(s.changelog.versions.any { it.version == "v3.4.1" })
-      assertTrue(s.aboutWhatsNewTitle.contains("3.4.2"))
+      assertTrue(s.aboutWhatsNewTitle.contains("3.4.4"))
       assertTrue(s.social.usernameClaimedButton.isNotBlank())
       assertTrue(s.social.developerBadgeInfoTitle.isNotBlank())
       assertTrue(s.social.developerBadgeInfoBody.isNotBlank())
@@ -973,10 +973,21 @@ class ExampleRobolectricTest {
     }
 
     val ru = stringsForLanguage("ru")
+    val en = stringsForLanguage("en")
+    val it = stringsForLanguage("it")
+
+    assertEquals("45 мин", ru.stats.minutesUnitShort(45))
+    assertEquals("1 ч", ru.stats.minutesUnitShort(60))
+    assertEquals("2 ч 15 мин", ru.stats.minutesUnitShort(135))
+    assertEquals("1 д", ru.stats.minutesUnitShort(1440))
+    assertEquals("2 д 3 ч", ru.stats.minutesUnitShort(3060))
+    assertEquals("1 d 2 h", en.stats.minutesUnitShort(1560))
+    assertEquals("1 g 2 h", it.stats.minutesUnitShort(1560))
+
     assertEquals("Пользователи", ru.devExtras.tabUsers)
     assertEquals("Вы вошли как", ru.social.settingsSignedInAsCaption)
     assertEquals("Юзернейм", ru.social.settingsUsernamePrefixLabel)
-    assertEquals("Проверить и сохранить", ru.playerV33.cropAvatarApplyButton)
+    assertEquals("Отправить на проверку", ru.playerV33.cropAvatarApplyButton)
     assertEquals("Пасхалка", ru.v34.easterEggTitle)
     assertEquals("катись нахуй отсюда", ru.v34.easterEggDescription)
     assertEquals("Звук трека", ru.playerV33.clipAudioTrackLabel)
@@ -1081,5 +1092,176 @@ class ExampleRobolectricTest {
     assertEquals(0L, canvasUi.clipDurationMs)
     assertEquals(1, canvasUi.clipAudioSessionId)
   }
+
+  @Test
+  fun `estimateUserCloudStorageBytes includes listeningStatsJson searchHistory friends and subscriptions`() {
+    val baseProfile = com.example.data.remote.CloudUserProfile(
+      userId = "u_weight_1",
+      displayName = "Alex",
+      username = "alex_music",
+      email = "alex@example.com",
+      accountUid = "SL-123456",
+      appVersion = "3.4.4",
+    )
+    val baseBytes = com.example.data.remote.estimateUserCloudStorageBytes(
+      profile = baseProfile,
+      tracks = emptyList(),
+      playlists = emptyList(),
+      playlistItemsCount = 0,
+    )
+    val richProfile = baseProfile.copy(
+      searchHistory = listOf("miyagi", "scriptonite", "lo-fi beats"),
+      listeningStatsJson = """[{"trackId":"t1","title":"Song","artist":"Artist","genre":"Pop","listenedMs":3600000,"playedAtMs":1700000000000}]""",
+    )
+    val richBytes = com.example.data.remote.estimateUserCloudStorageBytes(
+      profile = richProfile,
+      tracks = emptyList(),
+      playlists = emptyList(),
+      playlistItemsCount = 4,
+      friendsCount = 3,
+      subscriptionsCount = 5,
+    )
+    assertTrue("Base profile bytes must be positive", baseBytes > 200L)
+    assertTrue("Full account weight must include stats, history, items, friends, and subscriptions", richBytes > baseBytes + 3000L)
+  }
+
+  @Test
+  fun `startupArtworkTracker waits until all registered visible covers settle`() {
+    val tracker = com.example.ui.shaders.StartupArtworkTracker()
+    assertFalse(tracker.snapshot.value.allSettled)
+
+    tracker.register("cover_1")
+    tracker.register("cover_2")
+    assertFalse(tracker.snapshot.value.allSettled)
+    assertEquals(2, tracker.snapshot.value.registered)
+    assertEquals(0, tracker.snapshot.value.settled)
+
+    tracker.markSettled("cover_1")
+    assertFalse(tracker.snapshot.value.allSettled)
+    assertEquals(1, tracker.snapshot.value.settled)
+
+    tracker.markSettled("cover_2")
+    assertTrue(tracker.snapshot.value.allSettled)
+    assertEquals(2, tracker.snapshot.value.settled)
+
+    tracker.register("cover_3")
+    assertFalse(tracker.snapshot.value.allSettled)
+    tracker.unregister("cover_3")
+    assertTrue(tracker.snapshot.value.allSettled)
+  }
+
+  @Test
+  fun `startupReadinessEvaluator enforces 10s cap and requires all primary Home blocks online`() {
+    assertEquals(10_000L, com.example.ui.components.StartupReadinessEvaluator.MAX_STARTUP_WAIT_MS)
+
+    // Partial online Home while initial feed hasn't settled -> MUST keep waiting
+    assertFalse(
+      com.example.ui.components.StartupReadinessEvaluator.isHomeSectionsReady(
+        quickPicksCount = 2,
+        recommendedCount = 0,
+        trendingCount = 0,
+        filteredCount = 4,
+        isOnline = true,
+        isInitialFeedSettled = false,
+        isRefreshingTrending = true,
+        isRefreshingRecommendations = false,
+      ),
+    )
+
+    // Full visible Home sections populated (Quick Picks + Recommendations + Trending) -> READY
+    assertTrue(
+      com.example.ui.components.StartupReadinessEvaluator.isHomeSectionsReady(
+        quickPicksCount = 3,
+        recommendedCount = 6,
+        trendingCount = 8,
+        filteredCount = 10,
+        isOnline = true,
+        isInitialFeedSettled = false,
+        isRefreshingTrending = true,
+        isRefreshingRecommendations = false,
+      ),
+    )
+
+    // Offline with cached local tracks once feed is settled -> READY
+    assertTrue(
+      com.example.ui.components.StartupReadinessEvaluator.isHomeSectionsReady(
+        quickPicksCount = 1,
+        recommendedCount = 0,
+        trendingCount = 0,
+        filteredCount = 3,
+        isOnline = false,
+        isInitialFeedSettled = true,
+        isRefreshingTrending = false,
+        isRefreshingRecommendations = false,
+      ),
+    )
+  }
+
+  @Test
+  fun `navBarGlassSpriteCache bakes padded 3D bitmaps, frozen tab snapshots, and 40 percent muted lens once`() {
+    assertEquals(0.60f, com.example.ui.components.NavBarGlassSpriteCache.LENS_COLOR_INTENSITY_FACTOR, 0.001f)
+    com.example.ui.components.NavBarGlassSpriteCache.clear()
+
+    val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+    val first = com.example.ui.components.NavBarGlassSpriteCache.getOrBake(
+      context = context,
+      capsuleWidthPx = 900,
+      capsuleHeightPx = 192,
+      pillWidthPx = 270,
+      pillHeightPx = 156,
+      glowSizePx = 114,
+      isDark = true,
+      isAmoled = false,
+      accent = androidx.compose.ui.graphics.Color(0xFF8B5CF6),
+      unselectedIconColor = androidx.compose.ui.graphics.Color(0xFFB3B3B3),
+      density = 3f,
+    )
+    assertTrue(first.capsuleBitmap.width > 900)
+    assertTrue(first.capsuleBitmap.height > 192)
+    assertTrue(first.lensBitmap.width > 270)
+    assertTrue(first.lensBitmap.height > 156)
+    assertEquals(114, first.iconGlowBitmap.width)
+    assertEquals(114, first.iconGlowBitmap.height)
+    assertEquals(3, first.frozenTabBitmaps.size)
+    first.frozenTabBitmaps.forEach { frozen ->
+      assertEquals(first.capsuleBitmap.width, frozen.width)
+      assertEquals(first.capsuleBitmap.height, frozen.height)
+    }
+
+    // Identical parameters + nearby quantized accent hit the same cached sprite instance (zero re-bake)
+    val second = com.example.ui.components.NavBarGlassSpriteCache.getOrBake(
+      context = context,
+      capsuleWidthPx = 900,
+      capsuleHeightPx = 192,
+      pillWidthPx = 270,
+      pillHeightPx = 156,
+      glowSizePx = 114,
+      isDark = true,
+      isAmoled = false,
+      accent = androidx.compose.ui.graphics.Color(0xFF8C5DF7),
+      unselectedIconColor = androidx.compose.ui.graphics.Color(0xFFB3B3B3),
+      density = 3f,
+    )
+    assertTrue(first === second)
+
+    // Clearing cache on memory pressure forces fresh bake on next access
+    com.example.ui.components.NavBarGlassSpriteCache.clear()
+    val afterClear = com.example.ui.components.NavBarGlassSpriteCache.getOrBake(
+      context = context,
+      capsuleWidthPx = 900,
+      capsuleHeightPx = 192,
+      pillWidthPx = 270,
+      pillHeightPx = 156,
+      glowSizePx = 114,
+      isDark = true,
+      isAmoled = false,
+      accent = androidx.compose.ui.graphics.Color(0xFF8B5CF6),
+      unselectedIconColor = androidx.compose.ui.graphics.Color(0xFFB3B3B3),
+      density = 3f,
+    )
+    assertTrue(first !== afterClear)
+  }
 }
+
+
 

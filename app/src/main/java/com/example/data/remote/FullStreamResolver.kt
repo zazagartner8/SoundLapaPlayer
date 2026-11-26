@@ -47,7 +47,10 @@ import java.io.IOException
 import java.util.Collections
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
 @Immutable
@@ -180,6 +183,13 @@ object FullStreamResolver {
         val expiresAtMs: Long,
     )
 
+    private val resolverThreadCounter = AtomicInteger(1)
+    private val resolverExecutor: ExecutorService = Executors.newCachedThreadPool { runnable ->
+        Thread(runnable, "SoundLap-Resolver-${resolverThreadCounter.getAndIncrement()}").apply {
+            isDaemon = true
+        }
+    }
+
     private val resolverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @Volatile
@@ -188,9 +198,9 @@ object FullStreamResolver {
     private val okHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .apply { httpCache?.let { cache(it) } }
-            .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(18, TimeUnit.SECONDS)
+            .connectionPool(ConnectionPool(12, 5, TimeUnit.MINUTES))
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .build()
@@ -198,8 +208,8 @@ object FullStreamResolver {
 
     private val probeClient: OkHttpClient by lazy {
         okHttpClient.newBuilder()
-            .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(5, TimeUnit.SECONDS)
+            .connectTimeout(3500, TimeUnit.MILLISECONDS)
+            .readTimeout(3500, TimeUnit.MILLISECONDS)
             .build()
     }
 
@@ -1408,31 +1418,23 @@ object FullStreamResolver {
             }.getOrDefault(emptyList())
         }
 
-        // Fetch concurrently across YTM music_songs, YouTube videos, and SoundCloud so indie/RU/rap tracks resolve accurately
-        val ytmFut = CompletableFuture.supplyAsync { searchYouTubeMusic(query, limit = 8) }
-        val ytVidFut = CompletableFuture.supplyAsync { searchYouTubeVideosRaw(query) }
-        val scFut = CompletableFuture.supplyAsync { searchSoundCloud(query, limit = 8) }
+        // Launch YTM music_songs, SoundCloud, and YouTube videos concurrently on dedicated I/O threads
+        val ytmFut = CompletableFuture.supplyAsync({ searchYouTubeMusic(query, limit = 8) }, resolverExecutor)
+        val scFut = CompletableFuture.supplyAsync({ searchSoundCloud(query, limit = 8) }, resolverExecutor)
+        val ytVidFut = CompletableFuture.supplyAsync({ searchYouTubeVideosRaw(query) }, resolverExecutor)
 
-        val pool = LinkedHashMap<String, TrackEntity>()
-        listOf(ytmFut, ytVidFut, scFut).forEach { fut ->
-            runCatching { fut.get(8, TimeUnit.SECONDS) }.getOrDefault(emptyList()).forEach { item ->
-                val uri = item.sourceUri
-                if (!uri.isNullOrBlank() && uri != excludePageUrl) {
-                    pool.putIfAbsent(uri, item)
-                }
-            }
-        }
-
-        fun tryResolveCandidates(candidates: List<TrackEntity>): ResolvedAudioStream? {
+        fun tryResolveCandidates(candidates: List<TrackEntity>, minScoreOverride: Int? = null): ResolvedAudioStream? {
             if (candidates.isEmpty()) return null
             val scoredList = candidates.map { cand ->
                 cand to bestTrackMatchScoreConsideringSwap(cand, effArtist, effTitle, expectedDurationMs, parsedPair != null)
             }.sortedByDescending { it.second }
 
-            val minRequiredScore = if (effArtist.isNotBlank() && effTitle.isNotBlank()) 240 else 60
+            val minRequiredScore = minScoreOverride ?: if (effArtist.isNotBlank() && effTitle.isNotBlank()) 240 else 60
             val qualified = scoredList.filter { it.second >= minRequiredScore }
             val orderedToTry = if (qualified.isNotEmpty()) {
                 qualified
+            } else if (minScoreOverride != null) {
+                emptyList()
             } else {
                 // Only fall back to clearly positive candidates; never play an unrelated track
                 scoredList.filter { it.second >= 60 }.take(2)
@@ -1444,16 +1446,38 @@ object FullStreamResolver {
             return null
         }
 
+        // Fast-winner path: if YouTube Music returns a high-confidence match quickly, resolve immediately
+        // without blocking on slower SoundCloud/YouTube video searches.
+        val ytmResults = runCatching { ytmFut.get(4500, TimeUnit.MILLISECONDS) }.getOrDefault(emptyList())
+            .filter { !it.sourceUri.isNullOrBlank() && it.sourceUri != excludePageUrl }
+        if (ytmResults.isNotEmpty()) {
+            val fastScoreThreshold = if (effArtist.isNotBlank() && effTitle.isNotBlank()) 420 else 280
+            tryResolveCandidates(ytmResults, minScoreOverride = fastScoreThreshold)?.let { return it }
+        }
+
+        val pool = LinkedHashMap<String, TrackEntity>()
+        ytmResults.forEach { item ->
+            item.sourceUri?.let { uri -> pool.putIfAbsent(uri, item) }
+        }
+        listOf(scFut to 4200L, ytVidFut to 3200L).forEach { (fut, timeoutMs) ->
+            runCatching { fut.get(timeoutMs, TimeUnit.MILLISECONDS) }.getOrDefault(emptyList()).forEach { item ->
+                val uri = item.sourceUri
+                if (!uri.isNullOrBlank() && uri != excludePageUrl) {
+                    pool.putIfAbsent(uri, item)
+                }
+            }
+        }
+
         tryResolveCandidates(pool.values.toList())?.let { return it }
 
         // Targeted exact-artist + title retry if initial broad search missed or scored poorly
         if (effArtist.isNotBlank() && effTitle.isNotBlank()) {
             val strictQuery = "\"$effArtist\" \"$effTitle\""
-            val retryYtm = CompletableFuture.supplyAsync { searchYouTubeMusic(strictQuery, limit = 6) }
-            val retrySc = CompletableFuture.supplyAsync { searchSoundCloud("$effArtist $effTitle", limit = 6) }
+            val retryYtm = CompletableFuture.supplyAsync({ searchYouTubeMusic(strictQuery, limit = 6) }, resolverExecutor)
+            val retrySc = CompletableFuture.supplyAsync({ searchSoundCloud("$effArtist $effTitle", limit = 6) }, resolverExecutor)
             val retryPool = LinkedHashMap<String, TrackEntity>()
             listOf(retryYtm, retrySc).forEach { fut ->
-                runCatching { fut.get(6, TimeUnit.SECONDS) }.getOrDefault(emptyList()).forEach { item ->
+                runCatching { fut.get(4500, TimeUnit.MILLISECONDS) }.getOrDefault(emptyList()).forEach { item ->
                     val uri = item.sourceUri
                     if (!uri.isNullOrBlank() && uri != excludePageUrl) {
                         retryPool.putIfAbsent(uri, item)
@@ -1466,11 +1490,11 @@ object FullStreamResolver {
         // Retry with swapped artist/title ordering if "Left - Right" might be "Title - Artist"
         if (parsedPair != null) {
             val flippedQuery = "${parsedPair.second} ${parsedPair.first}".trim()
-            val retryYtm = CompletableFuture.supplyAsync { searchYouTubeMusic(flippedQuery, limit = 6) }
-            val retrySc = CompletableFuture.supplyAsync { searchSoundCloud(flippedQuery, limit = 6) }
+            val retryYtm = CompletableFuture.supplyAsync({ searchYouTubeMusic(flippedQuery, limit = 6) }, resolverExecutor)
+            val retrySc = CompletableFuture.supplyAsync({ searchSoundCloud(flippedQuery, limit = 6) }, resolverExecutor)
             val retryPool = LinkedHashMap<String, TrackEntity>()
             listOf(retryYtm, retrySc).forEach { fut ->
-                runCatching { fut.get(6, TimeUnit.SECONDS) }.getOrDefault(emptyList()).forEach { item ->
+                runCatching { fut.get(4500, TimeUnit.MILLISECONDS) }.getOrDefault(emptyList()).forEach { item ->
                     val uri = item.sourceUri
                     if (!uri.isNullOrBlank() && uri != excludePageUrl) {
                         retryPool.putIfAbsent(uri, item)

@@ -9,9 +9,12 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.unit.dp
+
+val LocalIsAmoledTheme = staticCompositionLocalOf { false }
 
 private fun buildDarkColorScheme(accent: Color) = darkColorScheme(
     primary = accent,
@@ -36,6 +39,31 @@ private fun buildDarkColorScheme(accent: Color) = darkColorScheme(
     outlineVariant = Color(0x1FFFFFFF),
     error = LiquidRose,
     onError = ObsidianVoid,
+)
+
+private fun buildAmoledColorScheme(accent: Color) = darkColorScheme(
+    primary = accent,
+    onPrimary = if (accent.luminance() > 0.50f) Color(0xFF000000) else Color.White,
+    primaryContainer = if (accent.luminance() < 0.04f) Color(0xFF1A1A22) else accent.copy(alpha = 0.22f),
+    onPrimaryContainer = SoundLapaCream,
+    secondary = LiquidCyan,
+    onSecondary = Color.Black,
+    secondaryContainer = Color(0xFF0F2328),
+    onSecondaryContainer = LiquidCyan,
+    tertiary = LiquidViolet,
+    onTertiary = Color.Black,
+    tertiaryContainer = Color(0xFF181226),
+    onTertiaryContainer = Color(0xFFE9DDFF),
+    background = Color(0xFF000000),
+    onBackground = Color(0xFFF8F8FC),
+    surface = Color(0xFF060608),
+    onSurface = Color(0xFFF8F8FC),
+    surfaceVariant = Color(0xFF101015),
+    onSurfaceVariant = Color(0xFFA8A4B4),
+    outline = Color(0x38FFFFFF),
+    outlineVariant = Color(0x1CFFFFFF),
+    error = LiquidRose,
+    onError = Color.Black,
 )
 
 private fun buildLightColorScheme(accent: Color) = lightColorScheme(
@@ -72,14 +100,15 @@ val SoundLapaShapes = Shapes(
 @Composable
 fun SoundLapaTheme(
     darkTheme: Boolean = true,
+    amoledTheme: Boolean = false,
     accentColor: Color = SoundLapaPurple,
     content: @Composable () -> Unit,
 ) {
-    val colorScheme = remember(darkTheme, accentColor) {
-        if (darkTheme) {
-            buildDarkColorScheme(accentColor)
-        } else {
-            buildLightColorScheme(accentColor)
+    val colorScheme = remember(darkTheme, amoledTheme, accentColor) {
+        when {
+            amoledTheme -> buildAmoledColorScheme(accentColor)
+            darkTheme -> buildDarkColorScheme(accentColor)
+            else -> buildLightColorScheme(accentColor)
         }
     }
 
@@ -90,6 +119,7 @@ fun SoundLapaTheme(
     ) {
         CompositionLocalProvider(
             LocalContentColor provides colorScheme.onBackground,
+            LocalIsAmoledTheme provides amoledTheme,
             content = content,
         )
     }
