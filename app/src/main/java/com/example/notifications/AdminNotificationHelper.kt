@@ -97,7 +97,7 @@ object AdminNotificationHelper {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val notification = NotificationCompat.Builder(context, CHANNEL_AVATAR_MODERATION)
-            .setSmallIcon(R.drawable.ic_notification_soundlap)
+            .setSmallIcon(R.drawable.ic_notification_music)
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
@@ -136,7 +136,7 @@ object AdminNotificationHelper {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val notification = NotificationCompat.Builder(context, CHANNEL_DEVELOPER_REPORTS)
-            .setSmallIcon(R.drawable.ic_notification_soundlap)
+            .setSmallIcon(R.drawable.ic_notification_music)
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
