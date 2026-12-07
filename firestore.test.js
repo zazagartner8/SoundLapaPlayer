@@ -998,5 +998,229 @@ test("Bug reports enforce initial open status and restrict status triage updates
   }
 });
 
+test("app_config update_policy enforces developer-only writes and authenticated get", async () => {
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, {
+    email: "alice@example.com",
+    email_verified: true,
+  }).firestore();
+
+  const policyRefPath = ["app_config", "update_policy"];
+
+  // Unauthenticated client cannot read or write update_policy
+  await assertFails(unauthDb.collection(policyRefPath[0]).doc(policyRefPath[1]).get());
+  await assertFails(
+    unauthDb.collection(policyRefPath[0]).doc(policyRefPath[1]).set({
+      enabled: true,
+      minVersionCode: 18,
+      updatedByUid: "anon",
+      updatedAt: ts(),
+    })
+  );
+
+  // Regular authenticated user can get update_policy, cannot list app_config, cannot write or delete
+  await assertSucceeds(aliceDb.collection(policyRefPath[0]).doc(policyRefPath[1]).get());
+  await assertFails(aliceDb.collection(policyRefPath[0]).get());
+  await assertFails(aliceDb.collection(policyRefPath[0]).doc("other_doc").get());
+  await assertFails(
+    aliceDb.collection(policyRefPath[0]).doc(policyRefPath[1]).set({
+      enabled: true,
+      minVersionCode: 18,
+      updatedByUid: ALICE_UID,
+      updatedAt: ts(),
+    })
+  );
+
+  if (DEV_TEST_EMAIL) {
+    const devUid = "dev_uid_1";
+    const devDb = testEnv.authenticatedContext(devUid, {
+      email: DEV_TEST_EMAIL,
+      email_verified: true,
+    }).firestore();
+
+    // Verified developer can create valid update_policy
+    await assertSucceeds(
+      devDb.collection(policyRefPath[0]).doc(policyRefPath[1]).set({
+        enabled: true,
+        minVersionCode: 18,
+        latestVersionName: "3.5.0",
+        message: "Пожалуйста, обновите SoundLap для продолжения работы.",
+        updateUrl: "https://play.google.com/store/apps/details?id=com.aistudio.soundlapa.x7k9m2",
+        updatedByUid: devUid,
+        updatedAt: ts(),
+      })
+    );
+
+    // Regular authenticated user can read the active policy
+    const snap = await assertSucceeds(aliceDb.collection(policyRefPath[0]).doc(policyRefPath[1]).get());
+    assert.equal(snap.data().enabled, true);
+    assert.equal(snap.data().minVersionCode, 18);
+
+    // Regular user still cannot update or delete it
+    await assertFails(
+      aliceDb.collection(policyRefPath[0]).doc(policyRefPath[1]).update({
+        enabled: false,
+        updatedAt: ts(),
+      })
+    );
+    await assertFails(aliceDb.collection(policyRefPath[0]).doc(policyRefPath[1]).delete());
+
+    // Invalid payloads must be rejected even for developer
+    await assertFails(
+      devDb.collection(policyRefPath[0]).doc(policyRefPath[1]).set({
+        enabled: true,
+        minVersionCode: 0,
+        updatedByUid: devUid,
+        updatedAt: ts(),
+      })
+    );
+    await assertFails(
+      devDb.collection(policyRefPath[0]).doc(policyRefPath[1]).set({
+        enabled: true,
+        minVersionCode: 18,
+        updateUrl: "http://insecure.example.com/app.apk",
+        updatedByUid: devUid,
+        updatedAt: ts(),
+      })
+    );
+    await assertFails(
+      devDb.collection(policyRefPath[0]).doc(policyRefPath[1]).set({
+        enabled: true,
+        minVersionCode: 18,
+        updatedByUid: devUid,
+        updatedAt: futureTs(),
+      })
+    );
+    await assertFails(
+      devDb.collection(policyRefPath[0]).doc(policyRefPath[1]).set({
+        enabled: true,
+        minVersionCode: 18,
+        extraField: "not_allowed",
+        updatedByUid: devUid,
+        updatedAt: ts(),
+      })
+    );
+
+    // Verified developer can update minimal payload (disabling forced update) and delete
+    await assertSucceeds(
+      devDb.collection(policyRefPath[0]).doc(policyRefPath[1]).set({
+        enabled: false,
+        minVersionCode: 17,
+        updatedByUid: devUid,
+        updatedAt: ts(),
+      })
+    );
+    await assertSucceeds(devDb.collection(policyRefPath[0]).doc(policyRefPath[1]).delete());
+  }
+});
+
+test("forced_updates enforces developer-only targeted writes and strict owner-only reads", async () => {
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, {
+    email: "alice@example.com",
+    email_verified: true,
+  }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, {
+    email: "bob@example.com",
+    email_verified: true,
+  }).firestore();
+
+  // Unauthenticated client cannot read or write
+  await assertFails(unauthDb.collection("forced_updates").doc(ALICE_UID).get());
+  await assertFails(
+    unauthDb.collection("forced_updates").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      minVersionCode: 18,
+      requireImmediate: true,
+      forcedByUid: "anon",
+      forcedAtMs: 1700000030000,
+      updatedAt: ts(),
+    })
+  );
+
+  // Regular user can check own doc, cannot read another user's doc, cannot list, cannot write
+  await assertSucceeds(aliceDb.collection("forced_updates").doc(ALICE_UID).get());
+  await assertFails(aliceDb.collection("forced_updates").doc(BOB_UID).get());
+  await assertFails(aliceDb.collection("forced_updates").get());
+  await assertFails(
+    aliceDb.collection("forced_updates").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      minVersionCode: 18,
+      requireImmediate: true,
+      forcedByUid: ALICE_UID,
+      forcedAtMs: 1700000030000,
+      updatedAt: ts(),
+    })
+  );
+
+  if (DEV_TEST_EMAIL) {
+    const devUid = "dev_uid_1";
+    const devDb = testEnv.authenticatedContext(devUid, {
+      email: DEV_TEST_EMAIL,
+      email_verified: true,
+    }).firestore();
+
+    // Developer cannot target themselves
+    await assertFails(
+      devDb.collection("forced_updates").doc(devUid).set({
+        userId: devUid,
+        minVersionCode: 18,
+        requireImmediate: true,
+        forcedByUid: devUid,
+        forcedAtMs: 1700000030000,
+        updatedAt: ts(),
+      })
+    );
+
+    // Developer can force-update Alice specifically
+    await assertSucceeds(
+      devDb.collection("forced_updates").doc(ALICE_UID).set({
+        userId: ALICE_UID,
+        minVersionCode: 18,
+        requireImmediate: true,
+        latestVersionName: "3.5.0",
+        message: "Обновите приложение для продолжения работы.",
+        updateUrl: "https://example.com/soundlap-update",
+        forcedByUid: devUid,
+        forcedAtMs: 1700000030000,
+        updatedAt: ts(),
+      })
+    );
+
+    // Alice can read her own record; Bob cannot read Alice's record; developer can list
+    const aliceSnap = await assertSucceeds(aliceDb.collection("forced_updates").doc(ALICE_UID).get());
+    assert.equal(aliceSnap.data().requireImmediate, true);
+    await assertFails(bobDb.collection("forced_updates").doc(ALICE_UID).get());
+    await assertSucceeds(devDb.collection("forced_updates").get());
+
+    // Alice cannot delete or modify her own forced update record
+    await assertFails(aliceDb.collection("forced_updates").doc(ALICE_UID).delete());
+    await assertFails(
+      aliceDb.collection("forced_updates").doc(ALICE_UID).update({
+        requireImmediate: false,
+        updatedAt: ts(),
+      })
+    );
+
+    // Invalid URL rejected even for developer
+    await assertFails(
+      devDb.collection("forced_updates").doc(BOB_UID).set({
+        userId: BOB_UID,
+        minVersionCode: 18,
+        requireImmediate: false,
+        updateUrl: "http://not-https.example.com/app",
+        forcedByUid: devUid,
+        forcedAtMs: 1700000030000,
+        updatedAt: ts(),
+      })
+    );
+
+    // Developer can clear Alice's targeted forced update
+    await assertSucceeds(devDb.collection("forced_updates").doc(ALICE_UID).delete());
+  }
+});
+
+
+
 
 

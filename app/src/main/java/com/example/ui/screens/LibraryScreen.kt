@@ -135,11 +135,13 @@ import com.example.ui.theme.LiquidRose
 import com.example.ui.theme.SoundLapMotion
 import com.example.ui.theme.expressivePressScale
 import com.example.ui.theme.resolveCoverImageData
+import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LibraryScreen(
     state: MainUiState,
+    isTabActiveProvider: () -> Boolean = { true },
     requestedSection: Int? = null,
     onConsumeRequestedSection: () -> Unit = {},
     onCreatePlaylist: (name: String, description: String, coverUri: Uri?) -> Unit,
@@ -205,20 +207,24 @@ fun LibraryScreen(
     }
     val likedTracks = remember(state.tracks) { state.tracks.filter { it.isLiked } }
     val userTracks = remember(state.tracks) { state.tracks.filter { it.isUserUpload } }
-    val tracksById = remember(state.tracks) { state.tracks.associateBy { it.id } }
     val latestLikedTracks by rememberUpdatedState(likedTracks)
     val latestUserTracks by rememberUpdatedState(userTracks)
 
     LaunchedEffect(openedPlaylist != null) {
-        onPlaylistDetailOpenChanged(openedPlaylist != null)
+        val hasOpened = openedPlaylist != null
+        androidx.compose.runtime.snapshotFlow { isTabActiveProvider() }.collect { active ->
+            onPlaylistDetailOpenChanged(hasOpened && active)
+        }
     }
     DisposableEffect(Unit) {
         onDispose { onPlaylistDetailOpenChanged(false) }
     }
 
-    if (openedPlaylist != null) {
-        BackHandler { openedPlaylistId = null }
-    }
+    LibraryPlaylistBackHandler(
+        hasOpenedPlaylist = openedPlaylist != null,
+        isTabActiveProvider = isTabActiveProvider,
+        onBack = { openedPlaylistId = null },
+    )
 
     if (showCreatePlaylistDialog) {
         CreatePlaylistDialog(
@@ -404,27 +410,29 @@ fun LibraryScreen(
             val libraryContext = LocalContext.current
             if (selectedSection == 0 && state.playlists.isNotEmpty()) {
                 LaunchedEffect(state.playlists) {
-                    state.playlists.take(8).forEach { pl ->
-                        val rawUrl = pl.playlist.coverArtPath?.takeIf { it.isNotBlank() }
-                            ?: pl.tracks.firstOrNull { !it.coverArtPath.isNullOrBlank() }?.coverArtPath
-                        val resolved = resolveCoverImageData(rawUrl, dataSaver = true)
-                        if (resolved != null) {
-                            PlaylistVisualCache.getOrLoadBlurredBackdrop(
-                                context = libraryContext,
-                                sourceKey = resolved.toString(),
-                                data = resolved,
-                            )
+                    androidx.compose.runtime.snapshotFlow { isTabActiveProvider() }.collect { active ->
+                        if (active) {
+                            delay(450L)
+                            state.playlists.take(8).forEach { pl ->
+                                val rawUrl = pl.playlist.coverArtPath?.takeIf { it.isNotBlank() }
+                                    ?: pl.tracks.firstOrNull { !it.coverArtPath.isNullOrBlank() }?.coverArtPath
+                                val resolved = resolveCoverImageData(rawUrl, dataSaver = true)
+                                if (resolved != null) {
+                                    PlaylistVisualCache.getOrLoadBlurredBackdrop(
+                                        context = libraryContext,
+                                        sourceKey = resolved.toString(),
+                                        data = resolved,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
             } else if (selectedSection == 1 && likedTracks.isNotEmpty()) {
-                PlaylistTrackCoverPrefetcher(
+                LibraryLikedPrefetchGate(
+                    isTabActiveProvider = isTabActiveProvider,
                     listState = libraryListState,
-                    tracks = likedTracks,
-                    headerItemsCount = 2,
-                    prefetchAheadCount = 10,
-                    prefetchBehindCount = 4,
-                    targetSizePx = 224,
+                    likedTracks = likedTracks,
                 )
             }
             OptimizedPlaylistLazyColumn(
@@ -843,6 +851,9 @@ fun LibraryScreen(
 
                     else -> {
                         item(key = "library_listening_stats", contentType = "listening_stats") {
+                            val tracksById = remember(state.tracks) {
+                                state.tracks.associateBy { it.id }
+                            }
                             ListeningStatsSection(
                                 events = state.settings.listeningEvents,
                                 fallbackHistory = state.settings.listeningHistory,
@@ -1900,3 +1911,32 @@ private fun EmptyLibraryNotice(text: String) {
         )
     }
 }
+
+@Composable
+private fun LibraryPlaylistBackHandler(
+    hasOpenedPlaylist: Boolean,
+    isTabActiveProvider: () -> Boolean,
+    onBack: () -> Unit,
+) {
+    val enabled = hasOpenedPlaylist && isTabActiveProvider()
+    BackHandler(enabled = enabled, onBack = onBack)
+}
+
+@Composable
+private fun LibraryLikedPrefetchGate(
+    isTabActiveProvider: () -> Boolean,
+    listState: androidx.compose.foundation.lazy.LazyListState,
+    likedTracks: List<TrackEntity>,
+) {
+    if (isTabActiveProvider()) {
+        PlaylistTrackCoverPrefetcher(
+            listState = listState,
+            tracks = likedTracks,
+            headerItemsCount = 2,
+            prefetchAheadCount = 10,
+            prefetchBehindCount = 4,
+            targetSizePx = 224,
+        )
+    }
+}
+

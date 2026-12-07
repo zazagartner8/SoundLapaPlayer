@@ -48,6 +48,12 @@ import com.example.ui.shaders.LocalIsMainUiVisible
 val LocalOnTopBannerReady = compositionLocalOf<(() -> Unit)?> { null }
 
 /**
+ * When true during cold startup, [TopBannerVideo] renders only its lightweight gradient scrim
+ * and skips creating ExoPlayer / MediaCodec / TextureView until Home is visible and interactive.
+ */
+val LocalDeferHeavyBannerVideo = compositionLocalOf { false }
+
+/**
  * Lightweight 15 FPS muted looped video banner rendered seamlessly behind the top utility bar.
  * Disables audio track decoding, uses a compact LoadControl for the compressed local raw asset,
  * reuses its center-crop Matrix, and pauses automatically when occluded or backgrounded.
@@ -58,6 +64,56 @@ fun TopBannerVideo(
     accent: Color,
     modifier: Modifier = Modifier,
 ) {
+    val batterySaver = LocalBatterySaverEnabled.current
+    val deferHeavyVideo = LocalDeferHeavyBannerVideo.current
+    val onBannerReady = LocalOnTopBannerReady.current
+    val latestOnBannerReady by rememberUpdatedState(onBannerReady)
+    val bg = MaterialTheme.colorScheme.background
+    val isDark = bg.luminance() < 0.5f
+
+    var videoMountAllowed by remember { mutableStateOf(!deferHeavyVideo) }
+    LaunchedEffect(deferHeavyVideo, batterySaver) {
+        if (batterySaver) {
+            latestOnBannerReady?.invoke()
+            videoMountAllowed = false
+        } else if (!deferHeavyVideo && !videoMountAllowed) {
+            kotlinx.coroutines.delay(180L)
+            videoMountAllowed = true
+        }
+    }
+
+    val scrimBrush = remember(isDark, accent, bg) {
+        val topTint = if (isDark) Color(0x2609080D) else Color(0x1C18151D)
+        val midTint = if (isDark) Color(0x0A09080D) else Color(0x0818151D)
+        Brush.verticalGradient(
+            0.0f to topTint,
+            0.42f to midTint,
+            0.70f to bg.copy(alpha = 0.42f),
+            0.88f to bg.copy(alpha = 0.84f),
+            1.0f to bg,
+        )
+    }
+
+    Box(modifier = modifier) {
+        if (!batterySaver && videoMountAllowed) {
+            TopBannerVideoPlayerLayer(
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(scrimBrush),
+        )
+    }
+}
+
+@OptIn(UnstableApi::class)
+@Composable
+private fun TopBannerVideoPlayerLayer(
+    modifier: Modifier = Modifier,
+) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val batterySaver = LocalBatterySaverEnabled.current
@@ -66,8 +122,6 @@ fun TopBannerVideo(
     val latestBatterySaver by rememberUpdatedState(batterySaver)
     val latestIsUiVisible by rememberUpdatedState(isUiVisible)
     val latestOnBannerReady by rememberUpdatedState(onBannerReady)
-    val bg = MaterialTheme.colorScheme.background
-    val isDark = bg.luminance() < 0.5f
 
     val videoWidthState = remember { mutableIntStateOf(0) }
     val videoHeightState = remember { mutableIntStateOf(0) }
@@ -80,12 +134,6 @@ fun TopBannerVideo(
         if (!hasReportedReady) {
             hasReportedReady = true
             latestOnBannerReady?.invoke()
-        }
-    }
-
-    LaunchedEffect(batterySaver) {
-        if (batterySaver) {
-            reportBannerReadyOnce()
         }
     }
 
@@ -241,109 +289,87 @@ fun TopBannerVideo(
         }
     }
 
-    val scrimBrush = remember(isDark, accent, bg) {
-        val topTint = if (isDark) Color(0x2609080D) else Color(0x1C18151D)
-        val midTint = if (isDark) Color(0x0A09080D) else Color(0x0818151D)
-        Brush.verticalGradient(
-            0.0f to topTint,
-            0.42f to midTint,
-            0.70f to bg.copy(alpha = 0.42f),
-            0.88f to bg.copy(alpha = 0.84f),
-            1.0f to bg,
-        )
-    }
-
-    Box(modifier = modifier) {
-        if (!batterySaver) {
-            AndroidView(
-                factory = { ctx ->
-                    TextureView(ctx).apply {
-                        isOpaque = false
-                        layoutParams = ViewGroup.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                        )
-                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                            override fun onSurfaceTextureAvailable(
-                                surface: SurfaceTexture,
-                                width: Int,
-                                height: Int,
-                            ) {
-                                if (attachedTextureView !== this@apply) {
-                                    exoPlayer.setVideoTextureView(this@apply)
-                                    attachedTextureView = this@apply
-                                }
-                                val vw = if (videoWidthState.intValue > 0) videoWidthState.intValue else exoPlayer.videoSize.width
-                                val vh = if (videoHeightState.intValue > 0) videoHeightState.intValue else exoPlayer.videoSize.height
-                                if (vw > 0 && vh > 0) {
-                                    applyCenterCropMatrix(this@apply, vw, vh)
-                                }
-                                ensurePlayingBanner()
-                            }
-
-                            override fun onSurfaceTextureSizeChanged(
-                                surface: SurfaceTexture,
-                                width: Int,
-                                height: Int,
-                            ) {
-                                val vw = if (videoWidthState.intValue > 0) videoWidthState.intValue else exoPlayer.videoSize.width
-                                val vh = if (videoHeightState.intValue > 0) videoHeightState.intValue else exoPlayer.videoSize.height
-                                if (vw > 0 && vh > 0) {
-                                    applyCenterCropMatrix(this@apply, vw, vh)
-                                }
-                            }
-
-                            override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
-                                if (attachedTextureView === this@apply) {
-                                    exoPlayer.clearVideoTextureView(this@apply)
-                                    attachedTextureView = null
-                                }
-                                return true
-                            }
-
-                            override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
-                                reportBannerReadyOnce()
-                            }
+    AndroidView(
+        factory = { ctx ->
+            TextureView(ctx).apply {
+                isOpaque = false
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                )
+                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                    override fun onSurfaceTextureAvailable(
+                        surface: SurfaceTexture,
+                        width: Int,
+                        height: Int,
+                    ) {
+                        if (attachedTextureView !== this@apply) {
+                            exoPlayer.setVideoTextureView(this@apply)
+                            attachedTextureView = this@apply
                         }
-                        addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
-                            val tv = v as TextureView
-                            val vw = if (videoWidthState.intValue > 0) videoWidthState.intValue else exoPlayer.videoSize.width
-                            val vh = if (videoHeightState.intValue > 0) videoHeightState.intValue else exoPlayer.videoSize.height
-                            if (vw > 0 && vh > 0) {
-                                applyCenterCropMatrix(tv, vw, vh)
-                            }
-                        }
-                        exoPlayer.setVideoTextureView(this)
-                        attachedTextureView = this
-                    }
-                },
-                update = { view ->
-                    if (view.isAvailable && attachedTextureView !== view) {
-                        exoPlayer.setVideoTextureView(view)
-                        attachedTextureView = view
-                        lastMatrixKey = -1L
                         val vw = if (videoWidthState.intValue > 0) videoWidthState.intValue else exoPlayer.videoSize.width
                         val vh = if (videoHeightState.intValue > 0) videoHeightState.intValue else exoPlayer.videoSize.height
                         if (vw > 0 && vh > 0) {
-                            applyCenterCropMatrix(view, vw, vh)
+                            applyCenterCropMatrix(this@apply, vw, vh)
                         }
                         ensurePlayingBanner()
                     }
-                },
-                onRelease = { view ->
-                    if (attachedTextureView === view) {
-                        exoPlayer.clearVideoTextureView(view)
-                        attachedTextureView = null
-                    }
-                },
-                modifier = Modifier.fillMaxSize(),
-            )
-        }
 
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(scrimBrush),
-        )
-    }
+                    override fun onSurfaceTextureSizeChanged(
+                        surface: SurfaceTexture,
+                        width: Int,
+                        height: Int,
+                    ) {
+                        val vw = if (videoWidthState.intValue > 0) videoWidthState.intValue else exoPlayer.videoSize.width
+                        val vh = if (videoHeightState.intValue > 0) videoHeightState.intValue else exoPlayer.videoSize.height
+                        if (vw > 0 && vh > 0) {
+                            applyCenterCropMatrix(this@apply, vw, vh)
+                        }
+                    }
+
+                    override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+                        if (attachedTextureView === this@apply) {
+                            exoPlayer.clearVideoTextureView(this@apply)
+                            attachedTextureView = null
+                        }
+                        return true
+                    }
+
+                    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
+                        reportBannerReadyOnce()
+                    }
+                }
+                addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                    val tv = v as TextureView
+                    val vw = if (videoWidthState.intValue > 0) videoWidthState.intValue else exoPlayer.videoSize.width
+                    val vh = if (videoHeightState.intValue > 0) videoHeightState.intValue else exoPlayer.videoSize.height
+                    if (vw > 0 && vh > 0) {
+                        applyCenterCropMatrix(tv, vw, vh)
+                    }
+                }
+                exoPlayer.setVideoTextureView(this)
+                attachedTextureView = this
+            }
+        },
+        update = { view ->
+            if (view.isAvailable && attachedTextureView !== view) {
+                exoPlayer.setVideoTextureView(view)
+                attachedTextureView = view
+                lastMatrixKey = -1L
+                val vw = if (videoWidthState.intValue > 0) videoWidthState.intValue else exoPlayer.videoSize.width
+                val vh = if (videoHeightState.intValue > 0) videoHeightState.intValue else exoPlayer.videoSize.height
+                if (vw > 0 && vh > 0) {
+                    applyCenterCropMatrix(view, vw, vh)
+                }
+                ensurePlayingBanner()
+            }
+        },
+        onRelease = { view ->
+            if (attachedTextureView === view) {
+                exoPlayer.clearVideoTextureView(view)
+                attachedTextureView = null
+            }
+        },
+        modifier = modifier,
+    )
 }

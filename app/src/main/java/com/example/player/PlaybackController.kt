@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import androidx.compose.runtime.Immutable
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
@@ -35,6 +36,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.min
 
@@ -169,8 +171,7 @@ class PlaybackController(
 
     @Volatile
     private var activeListeningTrackId: String? = null
-    @Volatile
-    private var pendingListeningMs: Long = 0L
+    private val pendingListeningMs = AtomicLong(0L)
 
     private val _playbackState = MutableStateFlow(PlaybackUiState())
     val playbackState: StateFlow<PlaybackUiState> = _playbackState.asStateFlow()
@@ -295,14 +296,33 @@ class PlaybackController(
     }
 
     /**
+     * Atomically drains accumulated listening milliseconds if above [minThreshold], ensuring concurrent
+     * ticker and manual flushes can never double-count the same playback interval.
+     */
+    private fun drainPendingListeningMs(minThreshold: Long, discardBelowThreshold: Boolean): Long {
+        while (true) {
+            val current = pendingListeningMs.get()
+            if (current < minThreshold) {
+                if (discardBelowThreshold && current > 0L) {
+                    if (pendingListeningMs.compareAndSet(current, 0L)) return 0L
+                    continue
+                }
+                return 0L
+            }
+            if (pendingListeningMs.compareAndSet(current, 0L)) {
+                return current
+            }
+        }
+    }
+
+    /**
      * Immediately flushes any buffered in-memory listening seconds (even below the 10s periodic
      * threshold) so profile stats & Developer Users analytics reflect live listening time right away.
      */
     suspend fun flushPendingListeningNow() {
         val trackId = activeListeningTrackId ?: _playbackState.value.currentTrackId ?: return
-        val delta = pendingListeningMs
+        val delta = drainPendingListeningMs(minThreshold = 1_000L, discardBelowThreshold = false)
         if (delta < 1_000L) return
-        pendingListeningMs = 0L
         val trackObj = knownTracksById[trackId]
             ?: _queueTracks.value.find { it.id == trackId }
             ?: cachedQueue.find { it.id == trackId }
@@ -316,7 +336,7 @@ class PlaybackController(
         cachedQueue = tracks
         tracks.forEach { knownTracksById[it.id] = it }
         if (_queueTracks.value.isEmpty() && tracks.isNotEmpty()) {
-            _queueTracks.value = tracks.filter { resolveTrackUri(it) != null }
+            _queueTracks.value = tracks.filter { !it.cachedFilePath.isNullOrBlank() || !it.sourceUri.isNullOrBlank() }
         }
     }
 
@@ -1197,14 +1217,27 @@ class PlaybackController(
                 }
 
                 if (!isNetworkCurrentlyAvailable(context) && (knownTrack == null || !isTrackPlayableOffline(knownTrack))) {
-                    SoundLapaPlaybackService.stopActiveCrossfade(restorePrimaryVolume = true)
-                    runCatching {
-                        controller.volume = 1f
-                        controller.playWhenReady = false
-                        controller.pause()
+                    // When background service is actively managing a session, let it arm pendingNetworkResume
+                    // instead of hard-pausing playWhenReady and killing automatic resume on reconnect.
+                    if (!SoundLapaPlaybackService.isServiceRunning()) {
+                        SoundLapaPlaybackService.stopActiveCrossfade(restorePrimaryVolume = true)
+                        runCatching {
+                            controller.volume = 1f
+                            controller.playWhenReady = false
+                            controller.pause()
+                        }
+                        _playbackState.update { it.copy(isPlaying = false, isBuffering = false) }
+                    } else {
+                        _playbackState.update { it.copy(isBuffering = true) }
                     }
-                    _playbackState.update { it.copy(isPlaying = false, isBuffering = false) }
                     onOfflinePlaybackBlocked?.invoke(knownTrack?.title)
+                    return
+                }
+
+                // SoundLapaPlaybackService is the single authority for playback error recovery so two
+                // competing retry loops never fight over ExoPlayer state in the background.
+                if (SoundLapaPlaybackService.isServiceRunning()) {
+                    syncFromController(controller)
                     return
                 }
 
@@ -1307,14 +1340,20 @@ class PlaybackController(
         positionTickerJob = scope.launch {
             var lastPersistedTrackId: String? = null
             var lastPersistedPosMs = -1L
-            var lastListeningWallMs = 0L
+            var lastListeningElapsedMs = 0L
+            var lastListeningPosMs = -1L
 
             fun flushPendingListening(trackId: String?, force: Boolean) {
-                if (trackId == null) return
-                val minThreshold = if (force) 1000L else 10_000L
-                if (pendingListeningMs >= minThreshold) {
-                    val deltaToFlush = pendingListeningMs
-                    pendingListeningMs = 0L
+                if (trackId == null) {
+                    if (force) pendingListeningMs.set(0L)
+                    return
+                }
+                val minThreshold = if (force) 1_000L else 10_000L
+                val deltaToFlush = drainPendingListeningMs(
+                    minThreshold = minThreshold,
+                    discardBelowThreshold = force,
+                )
+                if (deltaToFlush >= minThreshold) {
                     val trackObj = knownTracksById[trackId]
                         ?: _queueTracks.value.find { it.id == trackId }
                         ?: cachedQueue.find { it.id == trackId }
@@ -1323,8 +1362,6 @@ class PlaybackController(
                             preferences.recordListeningProgress(trackObj, deltaToFlush)
                         }
                     }
-                } else if (force) {
-                    pendingListeningMs = 0L
                 }
             }
 
@@ -1334,6 +1371,7 @@ class PlaybackController(
                 if (controller != null && controller.mediaItemCount > 0) {
                     val controllerMediaId = controller.currentMediaItem?.mediaId
                     val now = System.currentTimeMillis()
+                    val nowElapsed = SystemClock.elapsedRealtime()
                     val activeRapidId = rapidSkipTrackId?.takeIf { now < rapidSkipExpiresAtMs }
                     val binderMatchesTarget = activeRapidId == null || controllerMediaId == activeRapidId
                     if (controllerMediaId != null && controllerMediaId == rapidSkipTrackId) {
@@ -1358,44 +1396,66 @@ class PlaybackController(
                     }
                     isActivelyRunning = playing || buffering
 
-                    // Track actual elapsed wall-clock listening time for Week/Month/Year stats + 40s play credit
+                    val isPendingSeek = pendingSeekTargetMs >= 0L && now < pendingSeekExpiresAt
+                    val isActuallyPlayingAudio = binderMatchesTarget &&
+                        controller.isPlaying &&
+                        controller.playbackState == Player.STATE_READY &&
+                        !buffering
+
+                    // Track verified monotonic listening time (cross-checked with actual audio progression)
                     if (controllerMediaId != activeListeningTrackId) {
                         flushPendingListening(activeListeningTrackId, force = true)
                         activeListeningTrackId = controllerMediaId
-                        lastListeningWallMs = if (playing && controller.isPlaying) now else 0L
-                    } else if (playing && controller.isPlaying && controllerMediaId != null) {
-                        val wallDelta = if (lastListeningWallMs > 0L) {
-                            (now - lastListeningWallMs).coerceIn(0L, 1500L)
+                        lastListeningElapsedMs = if (isActuallyPlayingAudio) nowElapsed else 0L
+                        lastListeningPosMs = if (isActuallyPlayingAudio) pos else -1L
+                    } else if (isActuallyPlayingAudio && controllerMediaId != null) {
+                        val rawWallDelta = if (lastListeningElapsedMs > 0L) {
+                            (nowElapsed - lastListeningElapsedMs).coerceAtLeast(0L)
                         } else {
                             0L
                         }
-                        pendingListeningMs += wallDelta
-                        lastListeningWallMs = now
-                        flushPendingListening(controllerMediaId, force = false)
-
-                        val shouldCreditPlay = playCountTracker.onProgressSample(
-                            trackId = controllerMediaId,
-                            posMs = pos,
+                        val verifiedDelta = ListeningTimeGuard.computeVerifiedDeltaMs(
+                            wallDeltaMs = rawWallDelta,
+                            previousPositionMs = lastListeningPosMs,
+                            currentPositionMs = pos,
+                            playbackSpeed = controller.playbackParameters.speed,
                             isActuallyPlaying = true,
-                            wallDeltaMs = wallDelta,
-                            expectPendingSeek = pendingSeekTargetMs >= 0L && now < pendingSeekExpiresAt,
+                            isBuffering = false,
+                            isMutedByClip = isClipAudioMuted,
+                            isPendingSeek = isPendingSeek,
                         )
-                        if (shouldCreditPlay) {
-                            val creditedTrack = knownTracksById[controllerMediaId]
-                                ?: cachedQueue.find { it.id == controllerMediaId }
-                            launch(Dispatchers.IO) {
-                                if (creditedTrack != null && dao.getTrackById(controllerMediaId) == null) {
-                                    dao.upsertTrack(creditedTrack)
-                                }
-                                dao.incrementPlayCount(controllerMediaId)
-                                if (creditedTrack != null) {
-                                    preferences.recordTrackPlayCredit(creditedTrack)
+                        lastListeningElapsedMs = nowElapsed
+                        lastListeningPosMs = pos
+
+                        if (verifiedDelta > 0L) {
+                            pendingListeningMs.addAndGet(verifiedDelta)
+                            flushPendingListening(controllerMediaId, force = false)
+
+                            val shouldCreditPlay = playCountTracker.onProgressSample(
+                                trackId = controllerMediaId,
+                                posMs = pos,
+                                isActuallyPlaying = true,
+                                wallDeltaMs = verifiedDelta,
+                                expectPendingSeek = isPendingSeek,
+                            )
+                            if (shouldCreditPlay) {
+                                val creditedTrack = knownTracksById[controllerMediaId]
+                                    ?: cachedQueue.find { it.id == controllerMediaId }
+                                launch(Dispatchers.IO) {
+                                    if (creditedTrack != null && dao.getTrackById(controllerMediaId) == null) {
+                                        dao.upsertTrack(creditedTrack)
+                                    }
+                                    dao.incrementPlayCount(controllerMediaId)
+                                    if (creditedTrack != null) {
+                                        preferences.recordTrackPlayCredit(creditedTrack)
+                                    }
                                 }
                             }
                         }
                     } else {
                         flushPendingListening(activeListeningTrackId, force = true)
-                        lastListeningWallMs = 0L
+                        lastListeningElapsedMs = 0L
+                        lastListeningPosMs = -1L
                     }
 
                     if (_positionMs.value != pos) {
@@ -1434,7 +1494,8 @@ class PlaybackController(
                 } else {
                     flushPendingListening(activeListeningTrackId, force = true)
                     activeListeningTrackId = null
-                    lastListeningWallMs = 0L
+                    lastListeningElapsedMs = 0L
+                    lastListeningPosMs = -1L
                 }
                 val nextDelayMs = when {
                     controller == null || controller.mediaItemCount == 0 -> 900L

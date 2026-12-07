@@ -176,7 +176,7 @@ object FullStreamResolver {
         "com.google.android.youtube/19.28.35 (Linux; U; Android 15; en_US; Pixel 9 Pro Build/AP3A.241005.015) gzip"
 
     private const val MIN_FULL_TRACK_SECONDS = 45L
-    private const val CACHE_TTL_MS = 90L * 60L * 1000L // 90 minutes
+    private const val CACHE_TTL_MS = 25L * 60L * 1000L // 25 minutes (signed CDN URLs expire faster on IP/Doze transitions)
 
     private data class CachedStreamEntry(
         val resolved: ResolvedAudioStream,
@@ -2180,6 +2180,13 @@ object FullStreamResolver {
         return item.duration >= MIN_FULL_TRACK_SECONDS
     }
 
+    private val gucWhRegex = Regex("=w\\d+-h\\d+[^/?&]*")
+    private val gucSRegex = Regex("=s\\d+[^/?&]*")
+    private val scArtworkSizeRegex =
+        Regex("-(?:tiny|small|badge|mini|large|t50x50|t67x67|t120x120|t200x200|t300x300|t500x500)(\\.[a-zA-Z0-9]+)((?:\\?.*)?)$")
+    private val ytThumbRegex =
+        Regex("https?://[^/]*ytimg\\.com/vi(?:_webp)?/([^/]+)/[^/?]+\\.(?:jpg|webp)(?:\\?.*)?$", RegexOption.IGNORE_CASE)
+
     fun upgradeArtworkUrl(
         rawUrl: String?,
         videoId: String? = null,
@@ -2197,23 +2204,19 @@ object FullStreamResolver {
             val sizeParam = if (dataSaver) "=w360-h360-l80-rj" else "=w1000-h1000-l90-rj"
             val sParam = if (dataSaver) "=s360-c-k-c0x00ffffff-no-rj" else "=s1000-c-k-c0x00ffffff-no-rj"
             val upgraded = url
-                .replace(Regex("=w\\d+-h\\d+[^/?&]*"), sizeParam)
-                .replace(Regex("=s\\d+[^/?&]*"), sParam)
+                .replace(gucWhRegex, sizeParam)
+                .replace(gucSRegex, sParam)
             return if (upgraded != url) upgraded else if (!url.contains("=")) "$url$sizeParam" else url
         }
 
         // SoundCloud artwork (-large is 100x100; -t300x300 for data saver, -t500x500 for HD)
         if (lower.contains("sndcdn.com/artworks")) {
             val scPreset = if (dataSaver) "-t300x300" else "-t500x500"
-            return url.replace(
-                Regex("-(?:tiny|small|badge|mini|large|t50x50|t67x67|t120x120|t200x200|t300x300|t500x500)(\\.[a-zA-Z0-9]+)((?:\\?.*)?)$"),
-                "$scPreset$1$2",
-            )
+            return url.replace(scArtworkSizeRegex, "$scPreset$1$2")
         }
 
         // Standard YouTube video thumbnails: strip signed sqp/rs params
-        val ytThumbMatch = Regex("https?://[^/]*ytimg\\.com/vi(?:_webp)?/([^/]+)/[^/?]+\\.(?:jpg|webp)(?:\\?.*)?$", RegexOption.IGNORE_CASE)
-            .matchEntire(url)
+        val ytThumbMatch = ytThumbRegex.matchEntire(url)
         if (ytThumbMatch != null) {
             val ytId = ytThumbMatch.groupValues[1]
             val ytPreset = if (dataSaver) "hqdefault.jpg" else "maxresdefault.jpg"

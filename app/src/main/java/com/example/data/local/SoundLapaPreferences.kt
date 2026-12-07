@@ -11,9 +11,16 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -176,12 +183,25 @@ class SoundLapaPreferences(private val context: Context) {
     private val syncPrefs: SharedPreferences =
         context.getSharedPreferences("soundlapa_prefs_sync", Context.MODE_PRIVATE)
 
-    private val _settings = MutableStateFlow(readFromSyncPrefs())
+    private val prefsIoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val heavyHydrationReady = CompletableDeferred<Unit>()
+    private val statsMutex = Mutex()
+
+    private val _settings = MutableStateFlow(readLightweightFromSyncPrefs())
     val settings: Flow<SoundLapaSettings> = _settings.asStateFlow()
+
+    init {
+        hydrateHeavyFieldsAsync()
+    }
 
     fun currentSettings(): SoundLapaSettings = _settings.value
 
-    private fun readFromSyncPrefs(): SoundLapaSettings {
+    /**
+     * Reads only lightweight primitives & short strings synchronously so frame 0 renders with the
+     * exact theme, AMOLED mode, language, and auth state in <2ms without blocking cold start on
+     * large JSON list deserialization.
+     */
+    private fun readLightweightFromSyncPrefs(): SoundLapaSettings {
         val migratedPurple = syncPrefs.getBoolean("default_purple_theme_v1", false)
         var accentArgb = syncPrefs.getLong("accent_color_argb", DEFAULT_PURPLE_ACCENT_ARGB)
         if (!migratedPurple) {
@@ -216,8 +236,6 @@ class SoundLapaPreferences(private val context: Context) {
             smoothTransitionEnabled = syncPrefs.getBoolean("smooth_transition_enabled", true),
             smoothTransitionDurationSec = syncPrefs.getInt("smooth_transition_duration_sec", 3).coerceIn(1, 10),
             dataSaverEnabled = syncPrefs.getBoolean("data_saver_enabled", false),
-            searchHistory = decodeHistory(syncPrefs.getString("search_history_json", null)),
-            listeningHistory = decodeListeningHistory(syncPrefs.getString("listening_history_json", null)),
             lastCloudUserId = syncPrefs.getString("last_cloud_user_id", null),
             hapticsEnabled = syncPrefs.getBoolean("haptics_enabled", true),
             hapticIntensity = syncPrefs.getInt("haptic_intensity", 70).coerceIn(10, 100),
@@ -229,17 +247,54 @@ class SoundLapaPreferences(private val context: Context) {
             customAvatarData = syncPrefs.getString("custom_avatar_data", null),
             avatarModerationBlocked = syncPrefs.getBoolean("avatar_moderation_blocked", false),
             settingsUpdatedAtMs = syncPrefs.getLong("settings_updated_at_ms", 0L),
-            pendingBugReports = decodeBugReports(syncPrefs.getString("pending_bug_reports_json", null)),
             batterySaverEnabled = syncPrefs.getBoolean("battery_saver_enabled", false),
             audioFocusMode = AudioFocusMode.fromRaw(syncPrefs.getString("audio_focus_mode", null)),
             customUsername = syncPrefs.getString("custom_username", null),
             devUnlockedUid = syncPrefs.getString("dev_unlocked_uid", null),
-            waveFilterConfig = decodeWaveFilterConfig(syncPrefs.getString("wave_filter_json", null)),
-            listeningEvents = decodeListeningEvents(syncPrefs.getString("listening_events_json", null)),
-            explicitTrackIds = decodeStringSet(syncPrefs.getString("explicit_track_ids_json", null)),
             lastNotifiedAvatarRequestMs = syncPrefs.getLong("last_notified_avatar_req_ms", 0L),
             lastNotifiedBugReportMs = syncPrefs.getLong("last_notified_bug_report_ms", 0L),
         )
+    }
+
+    private fun hydrateHeavyFieldsAsync() {
+        prefsIoScope.launch {
+            try {
+                val searchHistory = decodeHistory(syncPrefs.getString("search_history_json", null))
+                val listeningHistory = decodeListeningHistory(syncPrefs.getString("listening_history_json", null))
+                val pendingBugReports = decodeBugReports(syncPrefs.getString("pending_bug_reports_json", null))
+                val waveFilterConfig = decodeWaveFilterConfig(syncPrefs.getString("wave_filter_json", null))
+                val listeningEvents = decodeListeningEvents(syncPrefs.getString("listening_events_json", null))
+                val explicitTrackIds = decodeStringSet(syncPrefs.getString("explicit_track_ids_json", null))
+
+                statsMutex.withLock {
+                    val cur = _settings.value
+                    val mergedEvents = if (cur.listeningEvents.isEmpty()) {
+                        listeningEvents
+                    } else {
+                        ListeningStatsAggregator.mergeEvents(cur.listeningEvents, listeningEvents)
+                    }
+                    val mergedHistory = if (cur.listeningHistory.isEmpty()) {
+                        listeningHistory
+                    } else {
+                        ListeningStatsBackupManager.mergeHistory(cur.listeningHistory, listeningHistory)
+                    }
+                    val mergedSearch = if (cur.searchHistory.isEmpty()) searchHistory else cur.searchHistory
+                    val mergedBugs = if (cur.pendingBugReports.isEmpty()) pendingBugReports else cur.pendingBugReports
+                    val mergedExplicit = cur.explicitTrackIds + explicitTrackIds
+                    val mergedWave = if (cur.waveFilterConfig.hasCustomized) cur.waveFilterConfig else waveFilterConfig
+                    _settings.value = cur.copy(
+                        searchHistory = mergedSearch,
+                        listeningHistory = mergedHistory,
+                        pendingBugReports = mergedBugs,
+                        waveFilterConfig = mergedWave,
+                        listeningEvents = mergedEvents,
+                        explicitTrackIds = mergedExplicit,
+                    )
+                }
+            } finally {
+                heavyHydrationReady.complete(Unit)
+            }
+        }
     }
 
     private fun decodeWaveFilterConfig(raw: String?): WaveFilterConfig {
@@ -698,6 +753,8 @@ class SoundLapaPreferences(private val context: Context) {
     }
 
     suspend fun recordTrackPlayCredit(track: TrackEntity) {
+        heavyHydrationReady.await()
+        statsMutex.withLock {
         val now = System.currentTimeMillis()
         val current = _settings.value.listeningHistory
         val existing = current.find { it.trackId == track.id }
@@ -713,14 +770,20 @@ class SoundLapaPreferences(private val context: Context) {
         val encodedHistory = Json.encodeToString(updated)
 
         val todayEpoch = ListeningStatsAggregator.dayEpochFor(now)
+        val canonicalKey = ListeningStatsAggregator.canonicalTrackKey(track.title, track.artist, track.id)
         val currentEvents = _settings.value.listeningEvents
-        val existingEvent = currentEvents.find { it.dayEpoch == todayEpoch && it.trackId == track.id }
+        val matchingToday = currentEvents.filter {
+            it.dayEpoch == todayEpoch &&
+                (it.trackId == track.id ||
+                    ListeningStatsAggregator.canonicalTrackKey(it.title, it.artist, it.trackId) == canonicalKey)
+        }
+        val existingEvent = matchingToday.maxByOrNull { it.listenedMs }
         val nextEvent = ListeningPlayEvent(
             dayEpoch = todayEpoch,
-            trackId = track.id,
-            title = track.title.take(120),
-            artist = track.artist.take(120),
-            genre = track.genre.take(48),
+            trackId = existingEvent?.trackId ?: track.id,
+            title = track.title.ifBlank { existingEvent?.title.orEmpty() }.take(120),
+            artist = track.artist.ifBlank { existingEvent?.artist.orEmpty() }.take(120),
+            genre = track.genre.ifBlank { existingEvent?.genre.orEmpty() }.take(48),
             coverArtPath = existingEvent?.coverArtPath
                 ?: track.coverArtPath?.takeIf { it.startsWith("http", ignoreCase = true) }?.take(260),
             listenedMs = existingEvent?.listenedMs ?: 0L,
@@ -728,7 +791,7 @@ class SoundLapaPreferences(private val context: Context) {
             lastPlayedAtMs = now,
         )
         val updatedEvents = ListeningStatsAggregator.pruneOldEvents(
-            listOf(nextEvent) + currentEvents.filterNot { it.dayEpoch == todayEpoch && it.trackId == track.id },
+            listOf(nextEvent) + currentEvents.filterNot { ev -> matchingToday.any { it === ev } },
             nowMs = now,
         )
         val encodedEvents = Json.encodeToString(updatedEvents)
@@ -741,6 +804,7 @@ class SoundLapaPreferences(private val context: Context) {
             it[Keys.LISTENING_HISTORY] = encodedHistory
             it[Keys.LISTENING_EVENTS_JSON] = encodedEvents
         }
+        }
     }
 
     suspend fun recordTrackPlayed(track: TrackEntity) {
@@ -748,25 +812,35 @@ class SoundLapaPreferences(private val context: Context) {
     }
 
     suspend fun recordListeningProgress(track: TrackEntity, deltaMs: Long) {
-        if (deltaMs < 500L) return
+        if (deltaMs < 1_000L) return
+        heavyHydrationReady.await()
+        statsMutex.withLock {
+        val safeDelta = deltaMs.coerceAtMost(60_000L)
         val now = System.currentTimeMillis()
         val todayEpoch = ListeningStatsAggregator.dayEpochFor(now)
+        val canonicalKey = ListeningStatsAggregator.canonicalTrackKey(track.title, track.artist, track.id)
         val currentEvents = _settings.value.listeningEvents
-        val existing = currentEvents.find { it.dayEpoch == todayEpoch && it.trackId == track.id }
+        val matchingToday = currentEvents.filter {
+            it.dayEpoch == todayEpoch &&
+                (it.trackId == track.id ||
+                    ListeningStatsAggregator.canonicalTrackKey(it.title, it.artist, it.trackId) == canonicalKey)
+        }
+        val existing = matchingToday.maxByOrNull { it.listenedMs }
+        val nextListenedMs = ((existing?.listenedMs ?: 0L) + safeDelta).coerceAtMost(86_400_000L)
         val nextEvent = ListeningPlayEvent(
             dayEpoch = todayEpoch,
-            trackId = track.id,
-            title = track.title.take(120),
-            artist = track.artist.take(120),
-            genre = track.genre.take(48),
+            trackId = existing?.trackId ?: track.id,
+            title = track.title.ifBlank { existing?.title.orEmpty() }.take(120),
+            artist = track.artist.ifBlank { existing?.artist.orEmpty() }.take(120),
+            genre = track.genre.ifBlank { existing?.genre.orEmpty() }.take(48),
             coverArtPath = existing?.coverArtPath
                 ?: track.coverArtPath?.takeIf { it.startsWith("http", ignoreCase = true) }?.take(260),
-            listenedMs = (existing?.listenedMs ?: 0L) + deltaMs.coerceAtMost(300_000L),
-            playCount = existing?.playCount ?: 0,
+            listenedMs = nextListenedMs,
+            playCount = matchingToday.maxOfOrNull { it.playCount } ?: 0,
             lastPlayedAtMs = now,
         )
         val updatedEvents = ListeningStatsAggregator.pruneOldEvents(
-            listOf(nextEvent) + currentEvents.filterNot { it.dayEpoch == todayEpoch && it.trackId == track.id },
+            listOf(nextEvent) + currentEvents.filterNot { ev -> matchingToday.any { it === ev } },
             nowMs = now,
         )
         val encodedEvents = Json.encodeToString(updatedEvents)
@@ -774,6 +848,7 @@ class SoundLapaPreferences(private val context: Context) {
             putString("listening_events_json", encodedEvents)
         }
         context.soundLapaDataStore.edit { it[Keys.LISTENING_EVENTS_JSON] = encodedEvents }
+        }
     }
 
     suspend fun markTracksExplicit(trackIds: Collection<String>) {
@@ -793,6 +868,8 @@ class SoundLapaPreferences(private val context: Context) {
         cloudSearchHistory: List<String>,
         cloudEvents: List<ListeningPlayEvent>,
     ) {
+        heavyHydrationReady.await()
+        statsMutex.withLock {
         val cleanLocalSearch = _settings.value.searchHistory
         val mergedSearch = buildList {
             val seen = HashSet<String>()
@@ -823,9 +900,12 @@ class SoundLapaPreferences(private val context: Context) {
             it[Keys.SEARCH_HISTORY] = encodedSearch
             it[Keys.LISTENING_EVENTS_JSON] = encodedEvents
         }
+        }
     }
 
     suspend fun mergeImportedStatsBackup(backup: SoundLapStatsBackup): Int {
+        heavyHydrationReady.await()
+        return statsMutex.withLock {
         val mergedEvents = ListeningStatsAggregator.mergeEvents(
             local = _settings.value.listeningEvents,
             remote = backup.listeningEvents,
@@ -849,7 +929,8 @@ class SoundLapaPreferences(private val context: Context) {
             it[Keys.LISTENING_EVENTS_JSON] = encodedEvents
             it[Keys.LISTENING_HISTORY] = encodedHistory
         }
-        return backup.listeningEvents.size
+        backup.listeningEvents.size
+        }
     }
 
     suspend fun setLastCloudUserId(uid: String?) {

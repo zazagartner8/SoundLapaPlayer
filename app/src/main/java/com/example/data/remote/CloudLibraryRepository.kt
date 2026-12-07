@@ -39,14 +39,24 @@ data class CloudSyncSummary(
     val totalCloudPlaylists: Int,
 )
 
-class CloudLibraryRepository(
-    private val db: FirebaseFirestore,
-    private val auth: FirebaseAuth = Firebase.auth,
+class CloudLibraryRepository private constructor(
+    dbProvider: () -> FirebaseFirestore,
+    private val auth: FirebaseAuth,
 ) {
+    private val db: FirebaseFirestore by lazy(dbProvider)
+
+    constructor(
+        db: FirebaseFirestore,
+        auth: FirebaseAuth = Firebase.auth,
+    ) : this(dbProvider = { db }, auth = auth)
+
     constructor(context: Context) : this(
-        db = FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id),
-        ),
+        dbProvider = {
+            val appCtx = context.applicationContext
+            FirebaseFirestore.getInstance(
+                appCtx.getString(R.string.firestore_database_id),
+            )
+        },
         auth = Firebase.auth,
     )
 
@@ -73,6 +83,12 @@ class CloudLibraryRepository(
         playlistsCollection(uid).document(safeFirestoreDocId(playlistId)).collection("items")
 
     private fun avatarRequestsCollection() = db.collection("avatar_requests")
+
+    private fun appConfigCollection() = db.collection("app_config")
+
+    private fun updatePolicyDocRef() = appConfigCollection().document("update_policy")
+
+    private fun forcedUpdatesCollection() = db.collection("forced_updates")
 
     fun isCurrentUserVerifiedDeveloper(): Boolean {
         val user = auth.currentUser ?: return false
@@ -592,6 +608,215 @@ class CloudLibraryRepository(
             return@withContext Result.failure(IllegalArgumentException("Empty report ID"))
         }
         val docRef = db.collection("bug_reports").document(cleanId)
+        try {
+            docRef.delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, docRef.path)
+            Result.failure(e)
+        }
+    }
+
+    fun observeAppUpdatePolicy(): Flow<CloudAppUpdatePolicy?> = flow {
+        val docRef = updatePolicyDocRef()
+        emitAll(
+            docRef.snapshots()
+                .map { snapshot ->
+                    if (snapshot.exists()) {
+                        snapshot.toObject(
+                            CloudAppUpdatePolicy::class.java,
+                            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+                        )
+                    } else {
+                        null
+                    }
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser != null) {
+                        handleFirestoreError(exceptionToLog, OperationType.GET, docRef.path)
+                    }
+                    emit(null)
+                },
+        )
+    }
+
+    suspend fun fetchAppUpdatePolicy(): Result<CloudAppUpdatePolicy?> = withContext(Dispatchers.IO) {
+        try {
+            requireUserId()
+        } catch (e: Exception) {
+            return@withContext Result.failure(e)
+        }
+        val docRef = updatePolicyDocRef()
+        try {
+            val snapshot = docRef.get().await()
+            val policy = if (snapshot.exists()) {
+                snapshot.toObject(
+                    CloudAppUpdatePolicy::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+                )
+            } else {
+                null
+            }
+            Result.success(policy)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, docRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun saveAppUpdatePolicy(
+        enabled: Boolean,
+        minVersionCode: Int,
+        latestVersionName: String? = null,
+        message: String? = null,
+        updateUrl: String? = null,
+    ): Result<CloudAppUpdatePolicy> = withContext(Dispatchers.IO) {
+        val actorUid = try {
+            requireUserId()
+        } catch (e: Exception) {
+            return@withContext Result.failure(e)
+        }
+        if (!isCurrentUserVerifiedDeveloper()) {
+            return@withContext Result.failure(IllegalAccessException("Verified developer account required"))
+        }
+        if (minVersionCode !in 1..1_000_000) {
+            return@withContext Result.failure(IllegalArgumentException("Invalid minimum version code"))
+        }
+        val cleanVersionName = latestVersionName?.trim()?.takeIf { it.isNotEmpty() }?.take(32)
+        val cleanMessage = message?.trim()?.takeIf { it.isNotEmpty() }?.take(500)
+        val cleanUrl = updateUrl?.trim()?.takeIf { it.isNotEmpty() }?.take(500)
+        if (cleanUrl != null && (cleanUrl.length < 10 || !cleanUrl.startsWith("https://"))) {
+            return@withContext Result.failure(IllegalArgumentException("Update URL must start with https://"))
+        }
+        val policy = CloudAppUpdatePolicy(
+            docId = "update_policy",
+            enabled = enabled,
+            minVersionCode = minVersionCode,
+            latestVersionName = cleanVersionName,
+            message = cleanMessage,
+            updateUrl = cleanUrl,
+            updatedByUid = actorUid,
+        )
+        val docRef = updatePolicyDocRef()
+        try {
+            docRef.set(policy.toWriteMap(actorUid)).await()
+            Result.success(policy)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, docRef.path)
+            Result.failure(e)
+        }
+    }
+
+    fun observeOwnForcedUpdate(uid: String): Flow<CloudUserForcedUpdate?> = flow {
+        val safeUid = safeFirestoreDocId(uid)
+        if (safeUid.isBlank()) {
+            emit(null)
+            return@flow
+        }
+        val docRef = forcedUpdatesCollection().document(safeUid)
+        emitAll(
+            docRef.snapshots()
+                .map { snapshot ->
+                    if (snapshot.exists()) {
+                        snapshot.toObject(
+                            CloudUserForcedUpdate::class.java,
+                            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+                        )
+                    } else {
+                        null
+                    }
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+                        handleFirestoreError(exceptionToLog, OperationType.GET, docRef.path)
+                    }
+                    emit(null)
+                },
+        )
+    }
+
+    suspend fun forceUpdateUser(
+        targetUid: String,
+        minVersionCode: Int,
+        requireImmediate: Boolean,
+        latestVersionName: String? = null,
+        message: String? = null,
+        updateUrl: String? = null,
+    ): Result<CloudUserForcedUpdate> = withContext(Dispatchers.IO) {
+        val actorUid = try {
+            requireUserId()
+        } catch (e: Exception) {
+            return@withContext Result.failure(e)
+        }
+        if (!isCurrentUserVerifiedDeveloper()) {
+            return@withContext Result.failure(IllegalAccessException("Verified developer account required"))
+        }
+        val safeTargetUid = safeFirestoreDocId(targetUid)
+        if (safeTargetUid.isBlank() || safeTargetUid == actorUid) {
+            return@withContext Result.failure(IllegalArgumentException("Cannot force update this user"))
+        }
+        if (minVersionCode !in 1..1_000_000) {
+            return@withContext Result.failure(IllegalArgumentException("Invalid minimum version code"))
+        }
+        val cleanVersionName = latestVersionName?.trim()?.takeIf { it.isNotEmpty() }?.take(32)
+        val cleanMessage = message?.trim()?.takeIf { it.isNotEmpty() }?.take(500)
+        val cleanUrl = updateUrl?.trim()?.takeIf { it.isNotEmpty() }?.take(500)
+        if (cleanUrl != null && (cleanUrl.length < 10 || !cleanUrl.startsWith("https://"))) {
+            return@withContext Result.failure(IllegalArgumentException("Update URL must start with https://"))
+        }
+        val record = CloudUserForcedUpdate(
+            docId = safeTargetUid,
+            userId = safeTargetUid,
+            minVersionCode = minVersionCode,
+            requireImmediate = requireImmediate,
+            latestVersionName = cleanVersionName,
+            message = cleanMessage,
+            updateUrl = cleanUrl,
+            forcedByUid = actorUid,
+            forcedAtMs = System.currentTimeMillis(),
+        )
+        val docRef = forcedUpdatesCollection().document(safeTargetUid)
+        try {
+            docRef.set(record.toWriteMap(safeTargetUid, actorUid)).await()
+            Result.success(record)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, docRef.path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun clearForcedUpdateUser(targetUid: String): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            requireUserId()
+        } catch (e: Exception) {
+            return@withContext Result.failure(e)
+        }
+        if (!isCurrentUserVerifiedDeveloper()) {
+            return@withContext Result.failure(IllegalAccessException("Verified developer account required"))
+        }
+        val safeTargetUid = safeFirestoreDocId(targetUid)
+        if (safeTargetUid.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Invalid target UID"))
+        }
+        val docRef = forcedUpdatesCollection().document(safeTargetUid)
         try {
             docRef.delete().await()
             Result.success(Unit)
@@ -2466,6 +2691,7 @@ class CloudLibraryRepository(
         profile: CloudUserProfile,
         metrics: CloudUserMetrics?,
         banRecord: CloudBanRecord?,
+        forcedUpdateRecord: CloudUserForcedUpdate? = null,
         fallbackUid: String,
         minProfileBytes: Long = 0L,
     ): DeveloperUserOverview {
@@ -2506,6 +2732,7 @@ class CloudLibraryRepository(
             banReason = banRecord?.reason,
             bannedAtMs = banRecord?.bannedAtMs ?: 0L,
             isModerator = isVerifiedModeratorUid(uid),
+            forcedUpdateRecord = forcedUpdateRecord,
         )
     }
 
@@ -2528,9 +2755,13 @@ class CloudLibraryRepository(
                     val bansDeferred = async {
                         runCatching { bannedUsersCollection().get().await() }.getOrNull()
                     }
+                    val forcedUpdatesDeferred = async {
+                        runCatching { forcedUpdatesCollection().get().await() }.getOrNull()
+                    }
                     val usersSnap = usersDeferred.await()
                     val metricsSnap = metricsDeferred.await()
                     val bansSnap = bansDeferred.await()
+                    val forcedUpdatesSnap = forcedUpdatesDeferred.await()
 
                     val metricsByUid = metricsSnap
                         ?.toObjects(CloudUserMetrics::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
@@ -2539,6 +2770,11 @@ class CloudLibraryRepository(
 
                     val bansByUid = bansSnap
                         ?.toObjects(CloudBanRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        ?.associateBy { it.userId.ifBlank { it.docId } }
+                        .orEmpty()
+
+                    val forcedUpdatesByUid = forcedUpdatesSnap
+                        ?.toObjects(CloudUserForcedUpdate::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                         ?.associateBy { it.userId.ifBlank { it.docId } }
                         .orEmpty()
 
@@ -2553,6 +2789,7 @@ class CloudLibraryRepository(
                             profile = profile,
                             metrics = metricsByUid[uid],
                             banRecord = bansByUid[uid],
+                            forcedUpdateRecord = forcedUpdatesByUid[uid],
                             fallbackUid = doc.id,
                             minProfileBytes = profileDocBytes,
                         )
@@ -2595,6 +2832,9 @@ class CloudLibraryRepository(
                     val banDeferred = async {
                         runCatching { bannedUsersCollection().document(safeUid).get().await() }.getOrNull()
                     }
+                    val forcedUpdateDeferred = async {
+                        runCatching { forcedUpdatesCollection().document(safeUid).get().await() }.getOrNull()
+                    }
                     val tracksDeferred = async { tracksCollection(safeUid).get().await() }
                     val playlistsDeferred = async { playlistsCollection(safeUid).get().await() }
                     val friendsDeferred = async { friendsCollection(safeUid).get().await() }
@@ -2603,6 +2843,7 @@ class CloudLibraryRepository(
                     val userSnap = userDeferred.await()
                     val metricsSnap = metricsDeferred.await()
                     val banSnap = banDeferred.await()
+                    val forcedUpdateSnap = forcedUpdateDeferred.await()
                     val tracksSnap = tracksDeferred.await()
                     val playlistsSnap = playlistsDeferred.await()
                     val friendsSnap = friendsDeferred.await()
@@ -2619,6 +2860,14 @@ class CloudLibraryRepository(
                     val banRecord = if (banSnap?.exists() == true) {
                         banSnap.toObject(
                             CloudBanRecord::class.java,
+                            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+                        )
+                    } else {
+                        null
+                    }
+                    val forcedUpdateRecord = if (forcedUpdateSnap?.exists() == true) {
+                        forcedUpdateSnap.toObject(
+                            CloudUserForcedUpdate::class.java,
                             DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
                         )
                     } else {
@@ -2691,6 +2940,7 @@ class CloudLibraryRepository(
                         profile = profile,
                         metrics = metric,
                         banRecord = banRecord,
+                        forcedUpdateRecord = forcedUpdateRecord,
                         fallbackUid = safeUid,
                         minProfileBytes = profileDocBytes,
                     )
@@ -2720,6 +2970,14 @@ class CloudLibraryRepository(
     companion object {
         private const val ONLINE_FRESHNESS_MS = 4L * 60_000L
         private const val ACTIVE_PLAYBACK_FRESHNESS_MS = 5L * 60_000L
+
+        fun lazyForDatabase(
+            databaseId: String,
+            auth: FirebaseAuth = Firebase.auth,
+        ): CloudLibraryRepository = CloudLibraryRepository(
+            dbProvider = { FirebaseFirestore.getInstance(databaseId) },
+            auth = auth,
+        )
 
         /**
          * Resolves effective (isOnline, currentTrackIsPlaying) for the Developer Users Inspector.

@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -91,10 +92,13 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -122,8 +126,6 @@ import com.example.ui.theme.LiquidMint
 import com.example.ui.theme.LocalIsAmoledTheme
 import com.example.ui.theme.SoundLapMotion
 import com.example.ui.theme.expressivePressScale
-import androidx.compose.runtime.withFrameNanos
-import androidx.compose.ui.graphics.ImageBitmap
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -935,75 +937,80 @@ fun LiquidBottomNavBar(
         SoundLapaTab.LIBRARY -> 2
     }
 
-    // Frozen-until-touch state machine:
-    // While idle (!isInteractive), the entire nav bar renders ONE flat pre-composited ImageBitmap
-    // with zero active animations, zero graphicsLayer reads, and zero per-frame redraws.
-    var isInteractive by remember { mutableStateOf(false) }
-    var optimisticIndex by remember { mutableIntStateOf(selectedIndex) }
-    var isDragging by remember { mutableStateOf(false) }
-    var dragPreviewIndex by remember { mutableIntStateOf(selectedIndex) }
-    var pendingNavJob by remember { mutableStateOf<Job?>(null) }
+    // Pre-resolve vector painters once so tapping/sliding never reloads drawables on Frame 0.
+    val homeFilledPainter = painterResource(R.drawable.ic_nav_home_filled)
+    val homeOutlinePainter = painterResource(R.drawable.ic_nav_home_outline)
+    val searchFilledPainter = painterResource(R.drawable.ic_nav_search_filled)
+    val searchOutlinePainter = painterResource(R.drawable.ic_nav_search_outline)
+    val libraryFilledPainter = painterResource(R.drawable.ic_nav_library_filled)
+    val libraryOutlinePainter = painterResource(R.drawable.ic_nav_library_outline)
+
+    val optimisticIndexState = remember { mutableIntStateOf(selectedIndex) }
+    val isDraggingState = remember { mutableStateOf(false) }
+    val dragPreviewIndexState = remember { mutableIntStateOf(selectedIndex) }
     var settleAnimJob by remember { mutableStateOf<Job?>(null) }
+    var liftAnimJob by remember { mutableStateOf<Job?>(null) }
     val lensPosition = remember { Animatable(selectedIndex.toFloat()) }
+    val dragLift = remember { Animatable(0f) }
 
     val currentOnSelectTab by rememberUpdatedState(onSelectTab)
+    val lensPositionProvider = remember(lensPosition) { { lensPosition.value } }
 
-    fun animateLensAndFreeze(targetIndex: Int) {
+    fun animateDragLift(target: Float) {
+        liftAnimJob?.cancel()
+        liftAnimJob = scope.launch {
+            dragLift.animateTo(
+                targetValue = target,
+                animationSpec = spring(
+                    dampingRatio = 0.66f,
+                    stiffness = 460f,
+                ),
+            )
+        }
+    }
+
+    fun animateLensTo(targetIndex: Int) {
         settleAnimJob?.cancel()
         settleAnimJob = scope.launch {
-            try {
-                if (abs(lensPosition.value - targetIndex.toFloat()) > 0.001f) {
-                    lensPosition.animateTo(
-                        targetValue = targetIndex.toFloat(),
-                        animationSpec = spring(
-                            dampingRatio = 0.72f,
-                            stiffness = 420f,
-                        ),
-                    )
-                }
-            } finally {
-                if (!isDragging) {
-                    isInteractive = false
-                }
+            if (abs(lensPosition.value - targetIndex.toFloat()) > 0.001f) {
+                lensPosition.animateTo(
+                    targetValue = targetIndex.toFloat(),
+                    animationSpec = spring(
+                        dampingRatio = 0.72f,
+                        stiffness = 420f,
+                    ),
+                )
             }
         }
     }
 
     LaunchedEffect(selectedIndex) {
-        if (!isDragging && pendingNavJob?.isActive != true) {
-            if (optimisticIndex != selectedIndex || abs(lensPosition.value - selectedIndex.toFloat()) > 0.001f) {
-                isInteractive = true
-                optimisticIndex = selectedIndex
-                dragPreviewIndex = selectedIndex
-                animateLensAndFreeze(selectedIndex)
-            }
-        }
-    }
-
-    fun dispatchDeferredTabNavigation(target: Int) {
-        pendingNavJob?.cancel()
-        pendingNavJob = scope.launch {
-            // Let the pre-baked glass lens kick off smoothly on frame 0 before
-            // NavHost composes the destination screen and starts the horizontal slide.
-            withFrameNanos { }
-            currentOnSelectTab(tabs[target])
+        if (!isDraggingState.value &&
+            (optimisticIndexState.intValue != selectedIndex || abs(lensPosition.value - selectedIndex.toFloat()) > 0.001f)
+        ) {
+            optimisticIndexState.intValue = selectedIndex
+            dragPreviewIndexState.intValue = selectedIndex
+            animateLensTo(selectedIndex)
         }
     }
 
     fun selectTabSmoothly(targetIndex: Int) {
         val clamped = targetIndex.coerceIn(0, tabs.lastIndex)
-        if (optimisticIndex == clamped && !isDragging && abs(lensPosition.value - clamped.toFloat()) <= 0.001f) {
-            isInteractive = false
+        if (optimisticIndexState.intValue == clamped &&
+            !isDraggingState.value &&
+            abs(lensPosition.value - clamped.toFloat()) <= 0.001f
+        ) {
             return
         }
-        isInteractive = true
-        if (optimisticIndex != clamped) {
+        if (optimisticIndexState.intValue != clamped) {
             haptics.tick()
         }
-        optimisticIndex = clamped
-        dragPreviewIndex = clamped
-        animateLensAndFreeze(clamped)
-        dispatchDeferredTabNavigation(clamped)
+        optimisticIndexState.intValue = clamped
+        dragPreviewIndexState.intValue = clamped
+        animateLensTo(clamped)
+        // Dispatch immediately on Frame 0 so the KeepAliveMainTabHost GPU slide and 3D glass lens
+        // animate in perfect lockstep with zero composition overhead.
+        currentOnSelectTab(tabs[clamped])
     }
 
     Box(
@@ -1016,6 +1023,7 @@ fun LiquidBottomNavBar(
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
+                .widthIn(max = 520.dp)
                 .height(64.dp)
                 .testTag("floating_telegram_bottom_nav"),
         ) {
@@ -1033,7 +1041,7 @@ fun LiquidBottomNavBar(
             val glowSizePx = with(density) { 38.dp.roundToPx() }.coerceAtLeast(1)
             val iconLiftMaxPx = with(density) { -2.dp.toPx() }
 
-            // Pre-baked offscreen sprites + 3 frozen full-bar static snapshots
+            // Pre-baked offscreen 3D Liquid Glass sprites (baked once per size/theme/accent)
             val glassSprites = rememberNavBarGlassSprites(
                 capsuleWidthPx = capsuleWidthPx,
                 capsuleHeightPx = capsuleHeightPx,
@@ -1047,67 +1055,111 @@ fun LiquidBottomNavBar(
                 density = density.density,
             )
 
-            // Instant wake on first pointer press, keeping the bar completely frozen until touched
-            val wakeOnTouchModifier = Modifier.pointerInput(Unit) {
-                awaitPointerEventScope {
-                    while (true) {
-                        val event = awaitPointerEvent(PointerEventPass.Initial)
-                        when (event.type) {
-                            PointerEventType.Press -> {
-                                if (!isInteractive) {
-                                    isInteractive = true
-                                }
-                            }
-                            PointerEventType.Release -> {
-                                // If the user touched and released without dragging or changing tab, freeze right back
-                                if (!isDragging && settleAnimJob?.isActive != true &&
-                                    abs(lensPosition.value - optimisticIndex.toFloat()) <= 0.001f
-                                ) {
-                                    isInteractive = false
-                                }
-                            }
-                            else -> Unit
-                        }
-                    }
-                }
+            // LAYER 1 (PERMANENTLY MOUNTED VISUAL LAYER):
+            // Never unmounts/remounts on tap — idle frames have 0 active animations and 0 redraws,
+            // while tap & drag frames update ONLY GPU RenderNode transforms and icon draw tint.
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                drawImage(
+                    image = glassSprites.capsuleBitmap,
+                    topLeft = Offset(
+                        x = -glassSprites.capsulePadPx.toFloat(),
+                        y = -glassSprites.capsulePadPx.toFloat(),
+                    ),
+                )
             }
 
-            if (!isInteractive) {
-                // MODE 1: COMPLETELY FROZEN STATIC SNAPSHOT (1 drawImage, 0 animations, 0 redraws)
-                val frozenIndex = optimisticIndex.coerceIn(0, glassSprites.frozenTabBitmaps.lastIndex)
-                val frozenBitmap = glassSprites.frozenTabBitmaps[frozenIndex]
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    drawImage(
-                        image = frozenBitmap,
-                        topLeft = Offset(
-                            x = -glassSprites.capsulePadPx.toFloat(),
-                            y = -glassSprites.capsulePadPx.toFloat(),
-                        ),
-                    )
-                }
-            } else {
-                // MODE 2: LIVE INTERACTIVE CAPSULE LAYER
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    drawImage(
-                        image = glassSprites.capsuleBitmap,
-                        topLeft = Offset(
-                            x = -glassSprites.capsulePadPx.toFloat(),
-                            y = -glassSprites.capsulePadPx.toFloat(),
-                        ),
-                    )
-                }
-            }
-
-            // Interactive touch/drag overlay (always listening for touch so wake is 0ms instant)
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .then(wakeOnTouchModifier)
-                    .padding(horizontal = 7.dp, vertical = 6.dp)
-                    .pointerInput(slotWidthPx, tabCount) {
-                        var lastHapticSlot = optimisticIndex
+                    .padding(horizontal = 7.dp, vertical = 6.dp),
+            ) {
+                // Sliding pre-baked 3D Liquid Glass lens — pure GPU RenderNode transform!
+                Canvas(
+                    modifier = Modifier
+                        .width(pillWidthDp)
+                        .fillMaxHeight()
+                        .graphicsLayer {
+                            val pos = lensPosition.value
+                            val lift = dragLift.value
+                            translationX = pos * slotWidthPx + pillHorizontalInsetPx
+                            val targetF = if (isDraggingState.value) {
+                                dragPreviewIndexState.intValue.toFloat()
+                            } else {
+                                optimisticIndexState.intValue.toFloat()
+                            }
+                            val travelDelta = abs(pos - targetF).coerceIn(0f, 1f)
+                            val velFactor = (abs(lensPosition.velocity) / 14f).coerceIn(0f, 1f)
+                            val stretch = maxOf(travelDelta * 0.75f, velFactor)
+                            scaleX = 1f + stretch * 0.16f + lift * 0.06f
+                            scaleY = 1f - stretch * 0.05f + lift * 0.09f
+                        },
+                ) {
+                    drawImage(
+                        image = glassSprites.lensBitmap,
+                        topLeft = Offset(
+                            x = -glassSprites.lensPadPx.toFloat(),
+                            y = -glassSprites.lensPadPx.toFloat(),
+                        ),
+                    )
+                }
+
+                // Foreground icon visuals — zero-recomposition draw/layer phase animation!
+                Row(
+                    modifier = Modifier.fillMaxSize(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    NavTabIconVisual(
+                        index = 0,
+                        lensPositionProvider = lensPositionProvider,
+                        iconGlowBitmap = glassSprites.iconGlowBitmap,
+                        selectedPainter = homeFilledPainter,
+                        unselectedPainter = homeOutlinePainter,
+                        accent = accent,
+                        unselectedIconColor = unselectedIconColor,
+                        iconLiftMaxPx = iconLiftMaxPx,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
+                    )
+                    NavTabIconVisual(
+                        index = 1,
+                        lensPositionProvider = lensPositionProvider,
+                        iconGlowBitmap = glassSprites.iconGlowBitmap,
+                        selectedPainter = searchFilledPainter,
+                        unselectedPainter = searchOutlinePainter,
+                        accent = accent,
+                        unselectedIconColor = unselectedIconColor,
+                        iconLiftMaxPx = iconLiftMaxPx,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
+                    )
+                    NavTabIconVisual(
+                        index = 2,
+                        lensPositionProvider = lensPositionProvider,
+                        iconGlowBitmap = glassSprites.iconGlowBitmap,
+                        selectedPainter = libraryFilledPainter,
+                        unselectedPainter = libraryOutlinePainter,
+                        accent = accent,
+                        unselectedIconColor = unselectedIconColor,
+                        iconLiftMaxPx = iconLiftMaxPx,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
+                    )
+                }
+            }
+
+            // LAYER 2 (PERSISTENT INTERACTION LAYER):
+            // Supports instant single-tap on any tab AND horizontal drag-to-slide.
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(slotWidthPx, innerPadHPx, tabCount) {
+                        var lastHapticSlot = optimisticIndexState.intValue
                         fun mapXToRubberBandSlot(rawX: Float): Float {
-                            val rawSlot = (rawX / slotWidthPx) - 0.5f
+                            val rawSlot = ((rawX - innerPadHPx) / slotWidthPx) - 0.5f
                             val maxSlot = (tabCount - 1).toFloat()
                             return when {
                                 rawSlot < 0f -> (rawSlot * 0.28f).coerceAtLeast(-0.14f)
@@ -1117,14 +1169,13 @@ fun LiquidBottomNavBar(
                         }
                         detectHorizontalDragGestures(
                             onDragStart = { startOffset ->
-                                pendingNavJob?.cancel()
                                 settleAnimJob?.cancel()
-                                isInteractive = true
-                                isDragging = true
+                                isDraggingState.value = true
+                                animateDragLift(1f)
                                 val mapped = mapXToRubberBandSlot(startOffset.x)
                                 val snapped = mapped.roundToInt().coerceIn(0, tabCount - 1)
                                 lastHapticSlot = snapped
-                                dragPreviewIndex = snapped
+                                dragPreviewIndexState.intValue = snapped
                                 scope.launch {
                                     lensPosition.snapTo(mapped)
                                 }
@@ -1135,7 +1186,7 @@ fun LiquidBottomNavBar(
                                 val snapped = mapped.roundToInt().coerceIn(0, tabCount - 1)
                                 if (snapped != lastHapticSlot) {
                                     lastHapticSlot = snapped
-                                    dragPreviewIndex = snapped
+                                    dragPreviewIndexState.intValue = snapped
                                     haptics.tick()
                                 }
                                 scope.launch {
@@ -1144,139 +1195,57 @@ fun LiquidBottomNavBar(
                             },
                             onDragEnd = {
                                 val target = lensPosition.value.roundToInt().coerceIn(0, tabCount - 1)
-                                isDragging = false
-                                optimisticIndex = target
-                                dragPreviewIndex = target
-                                animateLensAndFreeze(target)
-                                dispatchDeferredTabNavigation(target)
+                                isDraggingState.value = false
+                                animateDragLift(0f)
+                                optimisticIndexState.intValue = target
+                                dragPreviewIndexState.intValue = target
+                                animateLensTo(target)
+                                currentOnSelectTab(tabs[target])
                             },
                             onDragCancel = {
-                                val target = optimisticIndex.coerceIn(0, tabCount - 1)
-                                isDragging = false
-                                dragPreviewIndex = target
-                                animateLensAndFreeze(target)
+                                val target = optimisticIndexState.intValue.coerceIn(0, tabCount - 1)
+                                isDraggingState.value = false
+                                animateDragLift(0f)
+                                dragPreviewIndexState.intValue = target
+                                animateLensTo(target)
                             },
                         )
                     },
             ) {
-                if (!isInteractive) {
-                    // Invisible zero-draw hitboxes preserving >=48dp touch targets, testTags & TalkBack semantics
-                    Row(
-                        modifier = Modifier.fillMaxSize(),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        val hitItems = listOf(
+                Row(
+                    modifier = Modifier.fillMaxSize(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val hitItems = remember(strings) {
+                        listOf(
                             Triple(0, strings.tabHome, "nav_tab_home"),
                             Triple(1, strings.tabSearch, "nav_tab_search"),
                             Triple(2, strings.tabLibrary, "nav_tab_library"),
                         )
-                        hitItems.forEach { (idx, label, tag) ->
-                            val isSel = optimisticIndex == idx
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxHeight()
-                                    .minimumInteractiveComponentSize()
-                                    .semantics {
-                                        contentDescription = label
-                                        role = Role.Tab
-                                        selected = isSel
+                    }
+                    hitItems.forEach { (idx, label, tag) ->
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .minimumInteractiveComponentSize()
+                                .semantics {
+                                    contentDescription = label
+                                    role = Role.Tab
+                                    val activeIdx = if (isDraggingState.value) {
+                                        dragPreviewIndexState.intValue
+                                    } else {
+                                        optimisticIndexState.intValue
                                     }
-                                    .clickable(
-                                        interactionSource = remember { MutableInteractionSource() },
-                                        indication = null,
-                                        onClick = { selectTabSmoothly(idx) },
-                                    )
-                                    .testTag(tag),
-                            )
-                        }
-                    }
-                } else {
-                    val dragLift by animateFloatAsState(
-                        targetValue = if (isDragging) 1f else 0f,
-                        animationSpec = spring(
-                            dampingRatio = 0.66f,
-                            stiffness = 460f,
-                        ),
-                        label = "ios26LensLift",
-                    )
-
-                    // Sliding pre-baked 3D Liquid Glass lens — pure RenderNode transform!
-                    Canvas(
-                        modifier = Modifier
-                            .width(pillWidthDp)
-                            .fillMaxHeight()
-                            .graphicsLayer {
-                                translationX = lensPosition.value * slotWidthPx + pillHorizontalInsetPx
-                                val targetF = if (isDragging) dragPreviewIndex.toFloat() else optimisticIndex.toFloat()
-                                val travelDelta = abs(lensPosition.value - targetF).coerceIn(0f, 1f)
-                                val velFactor = (abs(lensPosition.velocity) / 14f).coerceIn(0f, 1f)
-                                val stretch = maxOf(travelDelta * 0.75f, velFactor)
-                                scaleX = 1f + stretch * 0.16f + dragLift * 0.06f
-                                scaleY = 1f - stretch * 0.05f + dragLift * 0.09f
-                            },
-                    ) {
-                        drawImage(
-                            image = glassSprites.lensBitmap,
-                            topLeft = Offset(
-                                x = -glassSprites.lensPadPx.toFloat(),
-                                y = -glassSprites.lensPadPx.toFloat(),
-                            ),
-                        )
-                    }
-
-                    // Foreground icon-only tabs (minimum 48dp touch targets)
-                    val activeHighlightIndex = if (isDragging) dragPreviewIndex else optimisticIndex
-                    Row(
-                        modifier = Modifier.fillMaxSize(),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        NavTabItem(
-                            index = 0,
-                            lensPositionProvider = { lensPosition.value },
-                            iconGlowBitmap = glassSprites.iconGlowBitmap,
-                            selected = activeHighlightIndex == 0,
-                            label = strings.tabHome,
-                            selectedIconRes = R.drawable.ic_nav_home_filled,
-                            unselectedIconRes = R.drawable.ic_nav_home_outline,
-                            iconLiftMaxPx = iconLiftMaxPx,
-                            testTag = "nav_tab_home",
-                            onClick = { selectTabSmoothly(0) },
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight(),
-                        )
-                        NavTabItem(
-                            index = 1,
-                            lensPositionProvider = { lensPosition.value },
-                            iconGlowBitmap = glassSprites.iconGlowBitmap,
-                            selected = activeHighlightIndex == 1,
-                            label = strings.tabSearch,
-                            selectedIconRes = R.drawable.ic_nav_search_filled,
-                            unselectedIconRes = R.drawable.ic_nav_search_outline,
-                            iconLiftMaxPx = iconLiftMaxPx,
-                            testTag = "nav_tab_search",
-                            onClick = { selectTabSmoothly(1) },
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight(),
-                        )
-                        NavTabItem(
-                            index = 2,
-                            lensPositionProvider = { lensPosition.value },
-                            iconGlowBitmap = glassSprites.iconGlowBitmap,
-                            selected = activeHighlightIndex == 2,
-                            label = strings.tabLibrary,
-                            selectedIconRes = R.drawable.ic_nav_library_filled,
-                            unselectedIconRes = R.drawable.ic_nav_library_outline,
-                            iconLiftMaxPx = iconLiftMaxPx,
-                            testTag = "nav_tab_library",
-                            onClick = { selectTabSmoothly(2) },
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight(),
+                                    selected = activeIdx == idx
+                                }
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = { selectTabSmoothly(idx) },
+                                )
+                                .testTag(tag),
                         )
                     }
                 }
@@ -1286,41 +1255,22 @@ fun LiquidBottomNavBar(
 }
 
 @Composable
-private fun NavTabItem(
+private fun NavTabIconVisual(
     index: Int,
     lensPositionProvider: () -> Float,
     iconGlowBitmap: ImageBitmap,
-    selected: Boolean,
-    label: String,
-    selectedIconRes: Int,
-    unselectedIconRes: Int,
+    selectedPainter: Painter,
+    unselectedPainter: Painter,
+    accent: Color,
+    unselectedIconColor: Color,
     iconLiftMaxPx: Float,
-    testTag: String,
-    onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val accent = MaterialTheme.colorScheme.primary
-    val interactionSource = remember { MutableInteractionSource() }
-
-    val iconTint by animateColorAsState(
-        targetValue = if (selected) accent else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
-        animationSpec = tween(160),
-        label = "navIconTint",
-    )
-
     Box(
-        modifier = modifier
-            .minimumInteractiveComponentSize()
-            .clip(CircleShape)
-            .clickable(
-                interactionSource = interactionSource,
-                indication = ripple(bounded = true, color = accent.copy(alpha = 0.24f)),
-                onClick = onClick,
-            )
-            .testTag(testTag),
+        modifier = modifier,
         contentAlignment = Alignment.Center,
     ) {
-        // Pre-baked radial accent glow driven purely via RenderNode alpha (zero shader allocations)
+        // Pre-baked radial accent glow driven purely via RenderNode alpha (zero recompositions)
         Canvas(
             modifier = Modifier
                 .size(38.dp)
@@ -1331,10 +1281,9 @@ private fun NavTabItem(
         ) {
             drawImage(image = iconGlowBitmap)
         }
-        Icon(
-            painter = painterResource(if (selected) selectedIconRes else unselectedIconRes),
-            contentDescription = label,
-            tint = iconTint,
+        // Icon tint, filled/outline swap, scale, and vertical lift run 100% in draw/layer phase
+        // with zero per-frame recompositions during both tap spring and horizontal drag.
+        Canvas(
             modifier = Modifier
                 .size(24.dp)
                 .graphicsLayer {
@@ -1344,7 +1293,17 @@ private fun NavTabItem(
                     scaleY = s
                     translationY = iconLiftMaxPx * proximity
                 },
-        )
+        ) {
+            val proximity = (1f - abs(lensPositionProvider() - index.toFloat())).coerceIn(0f, 1f)
+            val tint = lerp(unselectedIconColor, accent, proximity)
+            val painter = if (proximity >= 0.5f) selectedPainter else unselectedPainter
+            with(painter) {
+                draw(
+                    size = size,
+                    colorFilter = ColorFilter.tint(tint),
+                )
+            }
+        }
     }
 }
 
@@ -1363,11 +1322,13 @@ fun LiquidNavigationRail(
         containerColor = if (isAmoled) Color.Black else MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
     ) {
         Spacer(modifier = Modifier.height(16.dp))
-        val items = listOf(
-            Triple(SoundLapaTab.HOME, strings.tabHome, R.drawable.ic_nav_home_filled to R.drawable.ic_nav_home_outline),
-            Triple(SoundLapaTab.SEARCH, strings.tabSearch, R.drawable.ic_nav_search_filled to R.drawable.ic_nav_search_outline),
-            Triple(SoundLapaTab.LIBRARY, strings.tabLibrary, R.drawable.ic_nav_library_filled to R.drawable.ic_nav_library_outline),
-        )
+        val items = remember(strings) {
+            listOf(
+                Triple(SoundLapaTab.HOME, strings.tabHome, R.drawable.ic_nav_home_filled to R.drawable.ic_nav_home_outline),
+                Triple(SoundLapaTab.SEARCH, strings.tabSearch, R.drawable.ic_nav_search_filled to R.drawable.ic_nav_search_outline),
+                Triple(SoundLapaTab.LIBRARY, strings.tabLibrary, R.drawable.ic_nav_library_filled to R.drawable.ic_nav_library_outline),
+            )
+        }
         items.forEach { (tab, label, icons) ->
             val selected = selectedTab == tab
             val scale by animateFloatAsState(

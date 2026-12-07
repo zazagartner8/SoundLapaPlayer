@@ -616,7 +616,186 @@ class RecommendationAndImporterTest {
         val restored = synced.toLocalPlaylistEntity(existing = staleLocal)
         assertEquals(longCoverUrl, restored.coverArtPath)
     }
+
+    @Test
+    fun extractYouTubePlaylistIdAndInnertubeParserSupportLargePlaylists() {
+        assertEquals(
+            "PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI",
+            PlaylistImporter.extractYouTubePlaylistId(
+                "https://music.youtube.com/playlist?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI&si=xyz",
+            ),
+        )
+        assertEquals(
+            "PL1234567890ABCDEF",
+            PlaylistImporter.extractYouTubePlaylistId(
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL1234567890ABCDEF&index=3",
+            ),
+        )
+        assertEquals(null, PlaylistImporter.extractYouTubePlaylistId("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"))
+
+        val fakeInnertubeJson = """
+            {
+              "contents": [
+                {
+                  "playlistVideoRenderer": {
+                    "videoId": "abc123XYZ01",
+                    "title": {"runs": [{"text": "Midnight City"}]},
+                    "shortBylineText": {"runs": [{"text": "M83 - Topic"}]},
+                    "lengthSeconds": "243",
+                    "thumbnail": {"thumbnails": [{"url": "https://i.ytimg.com/vi/abc123XYZ01/hqdefault.jpg"}]}
+                  }
+                },
+                {
+                  "continuationItemRenderer": {
+                    "continuationEndpoint": {
+                      "continuationCommand": {
+                        "token": "4qmFsgJCEhhWTFBMMTIzNDU2Nzg5MEFCQ0RFRg"
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsedRoot = kotlinx.serialization.json.Json.parseToJsonElement(fakeInnertubeJson) as kotlinx.serialization.json.JsonObject
+        val (tracks, nextToken) = PlaylistImporter.extractYouTubeInnertubeItems(parsedRoot)
+        assertEquals(1, tracks.size)
+        assertEquals("Midnight City", tracks.first().title)
+        assertEquals("M83", tracks.first().artist)
+        assertEquals(243_000L, tracks.first().durationMs)
+        assertEquals("4qmFsgJCEhhWTFBMMTIzNDU2Nzg5MEFCQ0RFRg", nextToken)
+    }
+
+    @Test
+    fun spotifyEmbedSessionTokenAndYandexLargePlaylistParseBeyond100Tracks() {
+        val embedHtml = """
+            <html><body>
+            <script id="__NEXT_DATA__" type="application/json">
+            {"props":{"pageProps":{"state":{"settings":{"session":{"accessToken":"BQA_TEST_TOKEN_123","clientId":"client_abc","accessTokenExpirationTimestampMs":4102444800000}}}}}}
+            </script>
+            </body></html>
+        """.trimIndent()
+        val extracted = com.example.data.remote.SpotifyCatalogClient.extractEmbedSessionToken(embedHtml)
+        assertEquals("BQA_TEST_TOKEN_123", extracted?.first)
+        assertEquals("client_abc", extracted?.second)
+
+        val tracksJson = (1..155).joinToString(",") { idx ->
+            """{"title":"Track $idx","artists":[{"name":"Artist $idx"}],"durationMs":210000,"albums":[{"title":"Album $idx"}]}"""
+        }
+        val yandexJson = """{"playlist":{"title":"Mega Mix 155","tracks":[$tracksJson]}}"""
+        val parsedYandex = PlaylistImporter.parseYandexPlaylistJson(yandexJson, "Fallback")
+        assertEquals("Mega Mix 155", parsedYandex?.playlistName)
+        assertEquals(155, parsedYandex?.queries?.size)
+        assertEquals("Track 155", parsedYandex?.queries?.last()?.title)
+    }
+
+    @Test
+    fun searchPlatformEnumExposesExpectedSelectablePlatforms() {
+        val ids = com.example.data.remote.SearchPlatform.entries.map { it.id }
+        assertEquals(
+            listOf("all", "youtube_music", "soundcloud", "deezer", "audius", "local"),
+            ids,
+        )
+    }
+
+    @Test
+    fun cloudAppUpdatePolicyEnforcesMinVersionCodeAndHttpsUrl() {
+        val disabled = com.example.data.remote.CloudAppUpdatePolicy(
+            enabled = false,
+            minVersionCode = 20,
+        )
+        assertFalse(disabled.isUpdateRequiredFor(17))
+
+        val activePolicy = com.example.data.remote.CloudAppUpdatePolicy(
+            enabled = true,
+            minVersionCode = 18,
+            latestVersionName = "3.5.0",
+            message = "Update required",
+            updateUrl = "https://play.google.com/store/apps/details?id=com.aistudio.soundlapa.x7k9m2",
+        )
+        assertTrue(activePolicy.isUpdateRequiredFor(17))
+        assertFalse(activePolicy.isUpdateRequiredFor(18))
+        assertFalse(activePolicy.isUpdateRequiredFor(19))
+
+        val writeMap = activePolicy.toWriteMap("dev_uid_1")
+        assertEquals(true, writeMap["enabled"])
+        assertEquals(18, writeMap["minVersionCode"])
+        assertEquals("3.5.0", writeMap["latestVersionName"])
+        assertEquals("dev_uid_1", writeMap["updatedByUid"])
+        assertTrue(writeMap.containsKey("updatedAt"))
+
+        val minimalPolicy = com.example.data.remote.CloudAppUpdatePolicy(
+            enabled = true,
+            minVersionCode = 18,
+            latestVersionName = "   ",
+            message = "",
+            updateUrl = null,
+        )
+        val minimalMap = minimalPolicy.toWriteMap("dev_uid_1")
+        assertFalse(minimalMap.containsKey("latestVersionName"))
+        assertFalse(minimalMap.containsKey("message"))
+        assertFalse(minimalMap.containsKey("updateUrl"))
+
+        val insecurePolicy = com.example.data.remote.CloudAppUpdatePolicy(
+            enabled = true,
+            minVersionCode = 18,
+            updateUrl = "http://insecure.example.com/app",
+        )
+        var threw = false
+        try {
+            insecurePolicy.toWriteMap("dev_uid_1")
+        } catch (_: IllegalArgumentException) {
+            threw = true
+        }
+        assertTrue("Expected non-https updateUrl to throw IllegalArgumentException", threw)
+    }
+
+    @Test
+    fun cloudUserForcedUpdateSupportsImmediateAndVersionTargetedUpdates() {
+        val immediate = com.example.data.remote.CloudUserForcedUpdate(
+            userId = "user_1",
+            minVersionCode = 17,
+            requireImmediate = true,
+            message = "Обновите сейчас",
+            forcedByUid = "dev_uid_1",
+            forcedAtMs = 1700000030000L,
+        )
+        assertTrue(immediate.isUpdateRequiredFor(17))
+        assertTrue(immediate.isUpdateRequiredFor(99))
+
+        val globalFallback = com.example.data.remote.CloudAppUpdatePolicy(
+            enabled = false,
+            minVersionCode = 18,
+            latestVersionName = "3.5.0",
+            message = "Global msg",
+            updateUrl = "https://example.com/soundlap",
+        )
+        val effective = immediate.toEffectivePolicy(globalFallback)
+        assertEquals("Обновите сейчас", effective.message)
+        assertEquals("3.5.0", effective.latestVersionName)
+        assertEquals("https://example.com/soundlap", effective.updateUrl)
+
+        val versionTargeted = com.example.data.remote.CloudUserForcedUpdate(
+            userId = "user_2",
+            minVersionCode = 18,
+            requireImmediate = false,
+            forcedByUid = "dev_uid_1",
+            forcedAtMs = 1700000030000L,
+        )
+        assertTrue(versionTargeted.isUpdateRequiredFor(17))
+        assertFalse(versionTargeted.isUpdateRequiredFor(18))
+
+        val map = versionTargeted.toWriteMap("user_2", "dev_uid_1")
+        assertEquals("user_2", map["userId"])
+        assertEquals(18, map["minVersionCode"])
+        assertEquals(false, map["requireImmediate"])
+        assertEquals("dev_uid_1", map["forcedByUid"])
+        assertFalse(map.containsKey("updateUrl"))
+    }
 }
+
+
+
 
 
 

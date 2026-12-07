@@ -66,12 +66,18 @@ class SoundLapaApplication : Application(), ImageLoaderFactory {
     override fun onCreate() {
         super.onCreate()
         val initialSettings = preferences.currentSettings()
-        FullStreamResolver.isDataSaverEnabled = initialSettings.dataSaverEnabled
-        FullStreamResolver.isBatterySaverEnabled = initialSettings.batterySaverEnabled
-        FullStreamResolver.configureHttpCache(cacheDir)
-        FullStreamResolver.warmUpAsync()
-        PlaylistVisualCache.warmDiskIndexAsync(this, appScope)
+        // Pre-open Room SQLite on IO immediately so it is ready before MainActivity finishes first composition.
         appScope.launch(Dispatchers.IO) {
+            runCatching { database.openHelper.readableDatabase }
+        }
+        // Defer heavy network/cache/cleanup singletons so cold-start Main Thread & Room queries have zero contention.
+        appScope.launch(Dispatchers.IO) {
+            kotlinx.coroutines.delay(800L)
+            FullStreamResolver.isDataSaverEnabled = initialSettings.dataSaverEnabled
+            FullStreamResolver.isBatterySaverEnabled = initialSettings.batterySaverEnabled
+            FullStreamResolver.configureHttpCache(cacheDir)
+            FullStreamResolver.warmUpAsync()
+            PlaylistVisualCache.warmDiskIndexAsync(this@SoundLapaApplication, appScope)
             audioCacheManager.purgeLegacyStarterTracks()
         }
     }

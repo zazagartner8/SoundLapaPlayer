@@ -245,6 +245,26 @@ service cloud.firestore {
         data.subscribedAtMs is int && data.subscribedAtMs >= 0;
     }
 
+    function isValidUpdatePolicy(data) {
+      return data.enabled is bool &&
+        data.minVersionCode is int && data.minVersionCode >= 1 && data.minVersionCode <= 1000000 &&
+        (!('latestVersionName' in data) || (data.latestVersionName is string && data.latestVersionName.size() >= 1 && data.latestVersionName.size() <= 32)) &&
+        (!('message' in data) || (data.message is string && data.message.size() >= 1 && data.message.size() <= 500)) &&
+        (!('updateUrl' in data) || (data.updateUrl is string && data.updateUrl.size() >= 10 && data.updateUrl.size() <= 500 && data.updateUrl.matches('^https://.*'))) &&
+        data.updatedByUid is string && data.updatedByUid == request.auth.uid;
+    }
+
+    function isValidUserForcedUpdate(userId, data) {
+      return data.userId is string && data.userId == userId &&
+        data.minVersionCode is int && data.minVersionCode >= 1 && data.minVersionCode <= 1000000 &&
+        data.requireImmediate is bool &&
+        (!('latestVersionName' in data) || (data.latestVersionName is string && data.latestVersionName.size() >= 1 && data.latestVersionName.size() <= 32)) &&
+        (!('message' in data) || (data.message is string && data.message.size() >= 1 && data.message.size() <= 500)) &&
+        (!('updateUrl' in data) || (data.updateUrl is string && data.updateUrl.size() >= 10 && data.updateUrl.size() <= 500 && data.updateUrl.matches('^https://.*'))) &&
+        data.forcedByUid is string && data.forcedByUid == request.auth.uid &&
+        data.forcedAtMs is int && data.forcedAtMs >= 0;
+    }
+
     match /users/{userId} {
       allow get: if ((isOwner(userId) && isNotBanned()) || isVerifiedDeveloper()) && isValidId(userId);
       allow list: if (isOwner(userId) && isNotBanned()) || isVerifiedDeveloper();
@@ -688,6 +708,43 @@ service cloud.firestore {
         incoming().keys().hasOnly(['userId', 'reason', 'bannedByUid', 'bannedAtMs', 'updatedAt']) &&
         incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
         isValidBanRecord(userId, incoming());
+
+      allow delete: if isVerifiedDeveloper() && isValidId(userId);
+    }
+
+    match /app_config/{configId} {
+      allow get: if isSignedIn() && configId == 'update_policy';
+      allow list: if false;
+
+      allow create, update: if isVerifiedDeveloper() &&
+        configId == 'update_policy' &&
+        incoming().keys().hasAll(['enabled', 'minVersionCode', 'updatedByUid', 'updatedAt']) &&
+        incoming().keys().hasOnly([
+          'enabled', 'minVersionCode', 'latestVersionName', 'message', 'updateUrl',
+          'updatedByUid', 'updatedAt'
+        ]) &&
+        incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+        isValidUpdatePolicy(incoming());
+
+      allow delete: if isVerifiedDeveloper() && configId == 'update_policy';
+    }
+
+    match /forced_updates/{userId} {
+      allow get: if (isOwner(userId) || isVerifiedDeveloper()) && isValidId(userId);
+      allow list: if isVerifiedDeveloper();
+
+      allow create, update: if isVerifiedDeveloper() &&
+        isValidId(userId) &&
+        userId != request.auth.uid &&
+        incoming().keys().hasAll([
+          'userId', 'minVersionCode', 'requireImmediate', 'forcedByUid', 'forcedAtMs', 'updatedAt'
+        ]) &&
+        incoming().keys().hasOnly([
+          'userId', 'minVersionCode', 'requireImmediate', 'latestVersionName', 'message', 'updateUrl',
+          'forcedByUid', 'forcedAtMs', 'updatedAt'
+        ]) &&
+        incoming().updatedAt is timestamp && incoming().updatedAt <= request.time &&
+        isValidUserForcedUpdate(userId, incoming());
 
       allow delete: if isVerifiedDeveloper() && isValidId(userId);
     }

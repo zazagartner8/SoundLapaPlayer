@@ -49,7 +49,7 @@ class ExampleRobolectricTest {
     assertFalse(SoundLapaSettings().isGuestMode)
     assertFalse(SoundLapaSettings().batterySaverEnabled)
     assertEquals(com.example.data.local.AudioFocusMode.PAUSE, SoundLapaSettings().audioFocusMode)
-    assertEquals("3.4.4", BuildConfig.VERSION_NAME)
+    assertEquals("3.4.5", BuildConfig.VERSION_NAME)
     assertNotNull(HomeRoute)
 
     val ru = stringsForLanguage("ru")
@@ -57,9 +57,9 @@ class ExampleRobolectricTest {
     assertEquals("Лайкнутые", ru.favoritesTab)
     assertEquals("Загруженные треки", ru.myTracksTab)
     assertEquals("Сингл", ru.singleReleaseLabel)
-    assertTrue(ru.aboutWhatsNewTitle.contains("3.4.4"))
-    assertTrue(stringsForLanguage("en").aboutWhatsNewTitle.contains("3.4.4"))
-    assertTrue(stringsForLanguage("it").aboutWhatsNewTitle.contains("3.4.4"))
+    assertTrue(ru.aboutWhatsNewTitle.contains("3.4.5"))
+    assertTrue(stringsForLanguage("en").aboutWhatsNewTitle.contains("3.4.5"))
+    assertTrue(stringsForLanguage("it").aboutWhatsNewTitle.contains("3.4.5"))
     assertTrue(ru.confirmDeleteTitle.isNotBlank())
     assertTrue(ru.deleteConfirmAction.isNotBlank())
     assertTrue(ru.artistSearchProfileSubtitle.isNotBlank())
@@ -950,12 +950,13 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `v3_4_4 strings changelog listening duration formatting and clip audio labels are populated across languages`() {
+  fun `v3_4_5 strings changelog listening duration formatting and clip audio labels are populated across languages`() {
     listOf("ru", "en", "it").forEach { code ->
       val s = stringsForLanguage(code)
-      assertEquals("v3.4.4", s.changelog.versions.first().version)
+      assertEquals("v3.4.5", s.changelog.versions.first().version)
+      assertTrue(s.changelog.versions.any { it.version == "v3.4.4" })
       assertTrue(s.changelog.versions.any { it.version == "v3.4.1" })
-      assertTrue(s.aboutWhatsNewTitle.contains("3.4.4"))
+      assertTrue(s.aboutWhatsNewTitle.contains("3.4.5"))
       assertTrue(s.social.usernameClaimedButton.isNotBlank())
       assertTrue(s.social.developerBadgeInfoTitle.isNotBlank())
       assertTrue(s.social.developerBadgeInfoBody.isNotBlank())
@@ -1151,16 +1152,16 @@ class ExampleRobolectricTest {
   }
 
   @Test
-  fun `startupReadinessEvaluator enforces 10s cap and requires all primary Home blocks online`() {
-    assertEquals(10_000L, com.example.ui.components.StartupReadinessEvaluator.MAX_STARTUP_WAIT_MS)
+  fun `startupReadinessEvaluator enforces fast 1800ms cap and unlocks as soon as Home has content`() {
+    assertEquals(1_800L, com.example.ui.components.StartupReadinessEvaluator.MAX_STARTUP_WAIT_MS)
 
-    // Partial online Home while initial feed hasn't settled -> MUST keep waiting
+    // Empty Home while initial feed is still loading -> keep waiting
     assertFalse(
       com.example.ui.components.StartupReadinessEvaluator.isHomeSectionsReady(
-        quickPicksCount = 2,
+        quickPicksCount = 0,
         recommendedCount = 0,
         trendingCount = 0,
-        filteredCount = 4,
+        filteredCount = 0,
         isOnline = true,
         isInitialFeedSettled = false,
         isRefreshingTrending = true,
@@ -1168,11 +1169,11 @@ class ExampleRobolectricTest {
       ),
     )
 
-    // Full visible Home sections populated (Quick Picks + Recommendations + Trending) -> READY
+    // Cached/populated primary Home content -> fast-unlock immediately without waiting on remote refresh
     assertTrue(
       com.example.ui.components.StartupReadinessEvaluator.isHomeSectionsReady(
-        quickPicksCount = 3,
-        recommendedCount = 6,
+        quickPicksCount = 0,
+        recommendedCount = 0,
         trendingCount = 8,
         filteredCount = 10,
         isOnline = true,
@@ -1261,7 +1262,45 @@ class ExampleRobolectricTest {
     )
     assertTrue(first !== afterClear)
   }
+
+  @Test
+  fun `mainTabNavController keeps visited tabs mounted and advances transition epochs cleanly`() {
+    val controller = com.example.ui.components.MainTabNavController()
+    assertEquals(com.example.ui.SoundLapaTab.HOME, controller.selectedTab)
+    assertEquals(com.example.ui.SoundLapaTab.HOME, controller.previousTab)
+    assertEquals(0, controller.transitionEpoch)
+    assertEquals(setOf(com.example.ui.SoundLapaTab.HOME), controller.mountedTabs)
+
+    // Pre-warming mounts the tab without switching selection or triggering a transition
+    controller.prewarmTab(com.example.ui.SoundLapaTab.SEARCH)
+    assertEquals(com.example.ui.SoundLapaTab.HOME, controller.selectedTab)
+    assertEquals(0, controller.transitionEpoch)
+    assertTrue(com.example.ui.SoundLapaTab.SEARCH in controller.mountedTabs)
+
+    // Selecting Library mounts it and starts a HOME -> LIBRARY transition
+    controller.selectTab(com.example.ui.SoundLapaTab.LIBRARY)
+    assertEquals(com.example.ui.SoundLapaTab.LIBRARY, controller.selectedTab)
+    assertEquals(com.example.ui.SoundLapaTab.HOME, controller.previousTab)
+    assertEquals(1, controller.transitionEpoch)
+    assertEquals(
+      setOf(
+        com.example.ui.SoundLapaTab.HOME,
+        com.example.ui.SoundLapaTab.SEARCH,
+        com.example.ui.SoundLapaTab.LIBRARY,
+      ),
+      controller.mountedTabs,
+    )
+
+    // Re-selecting the same tab is a no-op
+    controller.selectTab(com.example.ui.SoundLapaTab.LIBRARY)
+    assertEquals(1, controller.transitionEpoch)
+
+    // Settling clears previousTab -> selectedTab
+    controller.markTransitionSettled()
+    assertEquals(com.example.ui.SoundLapaTab.LIBRARY, controller.previousTab)
+  }
 }
+
 
 
 

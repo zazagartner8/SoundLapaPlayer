@@ -1,6 +1,7 @@
 package com.example.data.remote
 
 import android.net.Uri
+import androidx.annotation.Keep
 import com.example.data.local.ListeningPlayEvent
 import com.example.data.local.ListeningStatsAggregator
 import com.example.data.local.PlaylistEntity
@@ -361,6 +362,97 @@ data class CloudPublicProfile(
     }
 }
 
+@Keep
+@IgnoreExtraProperties
+data class CloudAppUpdatePolicy(
+    @DocumentId val docId: String = "",
+    val enabled: Boolean = false,
+    val minVersionCode: Int = 1,
+    val latestVersionName: String? = null,
+    val message: String? = null,
+    val updateUrl: String? = null,
+    val updatedByUid: String = "",
+    @ServerTimestamp val updatedAt: Timestamp? = null,
+) {
+    fun isUpdateRequiredFor(currentVersionCode: Int): Boolean =
+        enabled && minVersionCode > currentVersionCode
+
+    fun toWriteMap(actorUid: String): Map<String, Any> = buildMap {
+        put("enabled", enabled)
+        put("minVersionCode", minVersionCode.coerceIn(1, 1_000_000))
+        latestVersionName?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            put("latestVersionName", it.take(32))
+        }
+        message?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            put("message", it.take(500))
+        }
+        updateUrl?.trim()?.takeIf { it.isNotEmpty() }?.let { rawUrl ->
+            val safeUrl = rawUrl.take(500)
+            require(safeUrl.length >= 10 && safeUrl.startsWith("https://")) {
+                "Update URL must start with https://"
+            }
+            put("updateUrl", safeUrl)
+        }
+        put("updatedByUid", actorUid)
+        put("updatedAt", FieldValue.serverTimestamp())
+    }
+}
+
+@Keep
+@IgnoreExtraProperties
+data class CloudUserForcedUpdate(
+    @DocumentId val docId: String = "",
+    val userId: String = "",
+    val minVersionCode: Int = 1,
+    val requireImmediate: Boolean = false,
+    val latestVersionName: String? = null,
+    val message: String? = null,
+    val updateUrl: String? = null,
+    val forcedByUid: String = "",
+    val forcedAtMs: Long = 0L,
+    @ServerTimestamp val updatedAt: Timestamp? = null,
+) {
+    fun isUpdateRequiredFor(currentVersionCode: Int): Boolean =
+        requireImmediate || minVersionCode > currentVersionCode
+
+    fun toEffectivePolicy(globalFallback: CloudAppUpdatePolicy? = null): CloudAppUpdatePolicy =
+        CloudAppUpdatePolicy(
+            docId = docId.ifBlank { userId },
+            enabled = true,
+            minVersionCode = minVersionCode,
+            latestVersionName = latestVersionName?.trim()?.takeIf { it.isNotEmpty() }
+                ?: globalFallback?.latestVersionName,
+            message = message?.trim()?.takeIf { it.isNotEmpty() }
+                ?: globalFallback?.message,
+            updateUrl = updateUrl?.trim()?.takeIf { it.isNotEmpty() }
+                ?: globalFallback?.updateUrl,
+            updatedByUid = forcedByUid,
+            updatedAt = updatedAt,
+        )
+
+    fun toWriteMap(targetUid: String, actorUid: String): Map<String, Any> = buildMap {
+        put("userId", safeFirestoreDocId(targetUid))
+        put("minVersionCode", minVersionCode.coerceIn(1, 1_000_000))
+        put("requireImmediate", requireImmediate)
+        latestVersionName?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            put("latestVersionName", it.take(32))
+        }
+        message?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            put("message", it.take(500))
+        }
+        updateUrl?.trim()?.takeIf { it.isNotEmpty() }?.let { rawUrl ->
+            val safeUrl = rawUrl.take(500)
+            require(safeUrl.length >= 10 && safeUrl.startsWith("https://")) {
+                "Update URL must start with https://"
+            }
+            put("updateUrl", safeUrl)
+        }
+        put("forcedByUid", actorUid)
+        put("forcedAtMs", forcedAtMs.coerceAtLeast(0L))
+        put("updatedAt", FieldValue.serverTimestamp())
+    }
+}
+
 @IgnoreExtraProperties
 data class CloudUsernameHandle(
     @DocumentId val docId: String = "",
@@ -509,7 +601,7 @@ data class CloudBugReport(
         put("reporterName", reporterName.trim().ifBlank { "SoundLap User" }.take(64))
         reporterAvatarUrl?.trim()?.takeIf { it.isNotEmpty() }?.let { put("reporterAvatarUrl", it.take(MAX_CLOUD_AVATAR_LEN)) }
         put("message", message.trim().ifBlank { "Bug report" }.take(1000))
-        put("appVersion", appVersion.trim().ifBlank { "3.4.4" }.take(32))
+        put("appVersion", appVersion.trim().ifBlank { "3.4.5" }.take(32))
         put("status", BugReportStatus.OPEN.wireValue)
         put("createdAtMs", createdAtMs.coerceAtLeast(0L))
         put("createdAt", FieldValue.serverTimestamp())
@@ -875,7 +967,11 @@ data class DeveloperUserOverview(
     val banReason: String? = null,
     val bannedAtMs: Long = 0L,
     val isModerator: Boolean = false,
-)
+    val forcedUpdateRecord: CloudUserForcedUpdate? = null,
+) {
+    val hasForcedUpdate: Boolean
+        get() = forcedUpdateRecord != null
+}
 
 data class DeveloperUserFullDetails(
     val overview: DeveloperUserOverview,

@@ -1,8 +1,11 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -16,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -27,11 +31,22 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.Album
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudQueue
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.PlayCircle
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -49,6 +64,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.key.Key
@@ -67,10 +83,13 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.graphics.vector.ImageVector
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.example.data.local.TrackEntity
 import com.example.data.remote.SearchArtistProfile
+import com.example.data.remote.SearchPlatform
 import com.example.ui.MainUiState
 import com.example.ui.components.TrackRowItem
 import com.example.ui.components.rememberSoundLapaHaptics
@@ -82,6 +101,7 @@ fun SearchScreen(
     onQueryChange: (String) -> Unit,
     onSubmitSearch: (String) -> Unit,
     onClearQuery: () -> Unit,
+    onSelectPlatform: (SearchPlatform) -> Unit = {},
     onRemoveHistoryItem: (String) -> Unit,
     onClearHistory: () -> Unit,
     onPlayTrack: (TrackEntity, List<TrackEntity>) -> Unit,
@@ -127,7 +147,7 @@ fun SearchScreen(
         ) {
             Spacer(modifier = Modifier.height(6.dp))
 
-            // Top Search Bar
+            // Top Search Bar with Firefox-style inline platform selector on the right
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -139,9 +159,9 @@ fun SearchScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                        .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (state.audius.isSearching) {
                         CircularProgressIndicator(
@@ -214,7 +234,7 @@ fun SearchScreen(
                                 onClearQuery()
                             },
                             modifier = Modifier
-                                .size(28.dp)
+                                .size(32.dp)
                                 .testTag("search_tab_clear_button"),
                         ) {
                             Icon(
@@ -225,6 +245,26 @@ fun SearchScreen(
                             )
                         }
                     }
+
+                    Box(
+                        modifier = Modifier
+                            .width(1.dp)
+                            .height(22.dp)
+                            .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)),
+                    )
+
+                    SearchPlatformMenuButton(
+                        selectedPlatform = state.searchPlatform,
+                        allLabel = strings.searchPlatformAll,
+                        localLabel = strings.searchPlatformLocal,
+                        menuHeader = strings.searchPlatformMenuHeader,
+                        selectorContentDescription = strings.searchPlatformSelectorCd,
+                        recommendedLabel = strings.searchPlatformRecommended,
+                        onSelectPlatform = { platform ->
+                            haptics.tick()
+                            onSelectPlatform(platform)
+                        },
+                    )
                 }
             }
 
@@ -352,12 +392,39 @@ fun SearchScreen(
                 }
             } else {
                 // Fast Search Results
-                Text(
-                    text = strings.searchResultsHeader,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onBackground,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = strings.searchResultsHeader,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onBackground,
+                    )
+                    if (state.searchPlatform != SearchPlatform.ALL) {
+                        val badgeLabel = searchPlatformLabel(
+                            platform = state.searchPlatform,
+                            allLabel = strings.searchPlatformAll,
+                            localLabel = strings.searchPlatformLocal,
+                        )
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        ) {
+                            Text(
+                                text = badgeLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
 
                 Spacer(modifier = Modifier.height(8.dp))
 
@@ -568,3 +635,196 @@ private fun ArtistSearchResultCard(
         }
     }
 }
+
+private fun searchPlatformLabel(
+    platform: SearchPlatform,
+    allLabel: String,
+    localLabel: String,
+): String = when (platform) {
+    SearchPlatform.ALL -> allLabel
+    SearchPlatform.YOUTUBE_MUSIC -> "YouTube Music"
+    SearchPlatform.SOUNDCLOUD -> "SoundCloud"
+    SearchPlatform.DEEZER -> "Deezer"
+    SearchPlatform.AUDIUS -> "Audius"
+    SearchPlatform.LOCAL -> localLabel
+}
+
+private fun searchPlatformIcon(platform: SearchPlatform): ImageVector = when (platform) {
+    SearchPlatform.ALL -> Icons.Rounded.Public
+    SearchPlatform.YOUTUBE_MUSIC -> Icons.Rounded.PlayCircle
+    SearchPlatform.SOUNDCLOUD -> Icons.Rounded.CloudQueue
+    SearchPlatform.DEEZER -> Icons.Rounded.GraphicEq
+    SearchPlatform.AUDIUS -> Icons.Rounded.Album
+    SearchPlatform.LOCAL -> Icons.Rounded.LibraryMusic
+}
+
+@Composable
+private fun SearchPlatformMenuButton(
+    selectedPlatform: SearchPlatform,
+    allLabel: String,
+    localLabel: String,
+    menuHeader: String,
+    selectorContentDescription: String,
+    recommendedLabel: String,
+    onSelectPlatform: (SearchPlatform) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val platforms = remember { SearchPlatform.entries }
+    var expanded by remember { mutableStateOf(false) }
+    val isFiltered = selectedPlatform != SearchPlatform.ALL
+    val arrowRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(180),
+        label = "platform_dropdown_chevron",
+    )
+    val buttonBg by animateColorAsState(
+        targetValue = if (isFiltered || expanded) {
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+        } else {
+            MaterialTheme.colorScheme.surface.copy(alpha = 0.65f)
+        },
+        animationSpec = tween(180),
+        label = "platform_btn_bg",
+    )
+    val buttonBorder by animateColorAsState(
+        targetValue = if (isFiltered || expanded) {
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+        } else {
+            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+        },
+        animationSpec = tween(180),
+        label = "platform_btn_border",
+    )
+    val selectedLabel = searchPlatformLabel(selectedPlatform, allLabel, localLabel)
+
+    Box(modifier = modifier) {
+        Surface(
+            onClick = { expanded = !expanded },
+            shape = CircleShape,
+            color = buttonBg,
+            contentColor = MaterialTheme.colorScheme.primary,
+            border = BorderStroke(1.dp, buttonBorder),
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .testTag("search_platform_menu_button"),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Icon(
+                    imageVector = searchPlatformIcon(selectedPlatform),
+                    contentDescription = "$selectorContentDescription: $selectedLabel",
+                    tint = if (isFiltered || expanded) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    modifier = Modifier.size(18.dp),
+                )
+                Icon(
+                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                    contentDescription = null,
+                    tint = if (isFiltered || expanded) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    modifier = Modifier
+                        .size(16.dp)
+                        .rotate(arrowRotation),
+                )
+            }
+        }
+
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            shape = RoundedCornerShape(20.dp),
+            containerColor = MaterialTheme.colorScheme.surface,
+            modifier = Modifier
+                .widthIn(min = 228.dp)
+                .testTag("search_platform_dropdown_menu"),
+        ) {
+            Text(
+                text = menuHeader,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+            )
+            HorizontalDivider(
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                modifier = Modifier.padding(bottom = 4.dp),
+            )
+            platforms.forEach { platform ->
+                val isSelected = platform == selectedPlatform
+                val label = searchPlatformLabel(platform, allLabel, localLabel)
+                DropdownMenuItem(
+                    text = {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (isSelected) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (platform == SearchPlatform.YOUTUBE_MUSIC) {
+                                Text(
+                                    text = recommendedLabel,
+                                    fontSize = 10.sp,
+                                    lineHeight = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.85f),
+                                    maxLines = 1,
+                                    modifier = Modifier.testTag("search_platform_ytm_recommended_label"),
+                                )
+                            }
+                        }
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = searchPlatformIcon(platform),
+                            contentDescription = null,
+                            tint = if (isSelected) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(19.dp),
+                        )
+                    },
+                    trailingIcon = if (isSelected) {
+                        {
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    } else {
+                        null
+                    },
+                    onClick = {
+                        expanded = false
+                        onSelectPlatform(platform)
+                    },
+                    modifier = Modifier.testTag("search_platform_${platform.id}"),
+                )
+            }
+        }
+    }
+}
+
+

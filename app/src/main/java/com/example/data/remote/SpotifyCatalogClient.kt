@@ -250,29 +250,87 @@ object SpotifyCatalogClient {
         return null
     }
 
-    private fun cacheSessionTokenFromHtml(html: String) {
-        val rawSession = Regex(
-            """<script[^>]*id=["']session["'][^>]*>(.*?)</script>""",
+    internal fun extractEmbedSessionToken(html: String): Pair<String, String?>? {
+        val nextData = Regex(
+            """<script[^>]*id=["']__NEXT_DATA__["'][^>]*>(.*?)</script>""",
             setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),
-        ).find(html)?.groupValues?.get(1)?.trim() ?: return
+        ).find(html)?.groupValues?.get(1)?.trim() ?: return null
 
-        runCatching {
-            val obj = jsonParser.parseToJsonElement(rawSession).jsonObject
-            val token = obj["accessToken"]?.jsonPrimitive?.contentOrNull?.trim()
-                ?.takeIf { it.isNotBlank() } ?: return
-            val clientId = obj["clientId"]?.jsonPrimitive?.contentOrNull?.trim()
+        return runCatching {
+            val root = jsonParser.parseToJsonElement(nextData).jsonObject
+            val session = root["props"]?.jsonObject
+                ?.get("pageProps")?.jsonObject
+                ?.get("state")?.jsonObject
+                ?.get("settings")?.jsonObject
+                ?.get("session")?.jsonObject
+                ?: return@runCatching null
+            val token = session["accessToken"]?.jsonPrimitive?.contentOrNull?.trim()
+                ?.takeIf { it.isNotBlank() } ?: return@runCatching null
+            val clientId = session["clientId"]?.jsonPrimitive?.contentOrNull?.trim()
                 ?.takeIf { it.isNotBlank() }
-            val expiresAt = obj["accessTokenExpirationTimestampMs"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+            val expiresAt = session["accessTokenExpirationTimestampMs"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
                 ?: (System.currentTimeMillis() + 20 * 60_000L)
             synchronized(spotifyTokenLock) {
                 cachedAnonAccessToken = token
                 cachedAnonTokenExpiryMs = expiresAt
                 if (clientId != null) cachedAnonClientId = clientId
             }
-        }
+            token to clientId
+        }.getOrNull()
     }
 
-    private fun ensureAnonymousSpotifyTokens(): Pair<String, String?>? {
+    private fun cacheSessionTokenFromHtml(html: String): Pair<String, String?>? {
+        val rawSession = Regex(
+            """<script[^>]*id=["']session["'][^>]*>(.*?)</script>""",
+            setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),
+        ).find(html)?.groupValues?.get(1)?.trim()
+        if (!rawSession.isNullOrBlank()) {
+            val parsed = runCatching {
+                val obj = jsonParser.parseToJsonElement(rawSession).jsonObject
+                val token = obj["accessToken"]?.jsonPrimitive?.contentOrNull?.trim()
+                    ?.takeIf { it.isNotBlank() } ?: return@runCatching null
+                val clientId = obj["clientId"]?.jsonPrimitive?.contentOrNull?.trim()
+                    ?.takeIf { it.isNotBlank() }
+                val expiresAt = obj["accessTokenExpirationTimestampMs"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+                    ?: (System.currentTimeMillis() + 20 * 60_000L)
+                synchronized(spotifyTokenLock) {
+                    cachedAnonAccessToken = token
+                    cachedAnonTokenExpiryMs = expiresAt
+                    if (clientId != null) cachedAnonClientId = clientId
+                }
+                token to clientId
+            }.getOrNull()
+            if (parsed != null) return parsed
+        }
+        return extractEmbedSessionToken(html)
+    }
+
+    private fun parseTokenEndpointResponse(tokenJson: String): Pair<String, String?>? {
+        return runCatching {
+            val obj = jsonParser.parseToJsonElement(tokenJson).jsonObject
+            val tok = obj["accessToken"]?.jsonPrimitive?.contentOrNull?.trim()
+                ?.takeIf { it.isNotBlank() } ?: return@runCatching null
+            val cid = obj["clientId"]?.jsonPrimitive?.contentOrNull?.trim()
+                ?.takeIf { it.isNotBlank() }
+            val exp = obj["accessTokenExpirationTimestampMs"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+                ?: (System.currentTimeMillis() + 20 * 60_000L)
+            synchronized(spotifyTokenLock) {
+                cachedAnonAccessToken = tok
+                cachedAnonTokenExpiryMs = exp
+                if (cid != null) cachedAnonClientId = cid
+            }
+            tok to cid
+        }.getOrNull()
+    }
+
+    internal fun acquireAnonymousSessionTokens(
+        spotifyPageUrl: String? = null,
+        htmlHint: String? = null,
+    ): Pair<String, String?>? {
+        if (!htmlHint.isNullOrBlank()) {
+            cacheSessionTokenFromHtml(htmlHint)
+        }
+
         val now = System.currentTimeMillis()
         synchronized(spotifyTokenLock) {
             val tok = cachedAnonAccessToken
@@ -292,29 +350,51 @@ object SpotifyCatalogClient {
             }
         }
 
+        // Strategy 1: Fetch SSR HTML with curl UA to read <script id="session">
+        if (accessToken == null && !spotifyPageUrl.isNullOrBlank()) {
+            httpGet(url = spotifyPageUrl, userAgent = SSR_CURL_USER_AGENT)?.let { ssrHtml ->
+                cacheSessionTokenFromHtml(ssrHtml)?.let { (tok, cid) ->
+                    accessToken = tok
+                    clientId = cid ?: clientId
+                }
+            }
+        }
+
+        // Strategy 2: Embed token endpoint (does not require browser TOTP in many regions)
         if (accessToken == null) {
-            val tokenJson = httpGet(
+            httpGet(
+                url = "https://open.spotify.com/get_access_token?reason=init&productType=embed",
+                userAgent = FullStreamResolver.DEFAULT_BROWSER_USER_AGENT,
+            )?.let { body ->
+                parseTokenEndpointResponse(body)?.let { (tok, cid) ->
+                    accessToken = tok
+                    clientId = cid ?: clientId
+                }
+            }
+        }
+
+        // Strategy 3: Classic web_player token endpoint
+        if (accessToken == null) {
+            httpGet(
                 url = "https://open.spotify.com/get_access_token?reason=transport&productType=web_player",
                 userAgent = FullStreamResolver.DEFAULT_BROWSER_USER_AGENT,
-            )
-            if (!tokenJson.isNullOrBlank()) {
-                runCatching {
-                    val obj = jsonParser.parseToJsonElement(tokenJson).jsonObject
-                    val tok = obj["accessToken"]?.jsonPrimitive?.contentOrNull?.trim()
-                        ?.takeIf { it.isNotBlank() }
-                    val cid = obj["clientId"]?.jsonPrimitive?.contentOrNull?.trim()
-                        ?.takeIf { it.isNotBlank() }
-                    val exp = obj["accessTokenExpirationTimestampMs"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
-                        ?: (System.currentTimeMillis() + 20 * 60_000L)
-                    if (tok != null) {
-                        synchronized(spotifyTokenLock) {
-                            cachedAnonAccessToken = tok
-                            cachedAnonTokenExpiryMs = exp
-                            if (cid != null) cachedAnonClientId = cid
-                        }
-                        accessToken = tok
-                        clientId = cid ?: clientId
-                    }
+            )?.let { body ->
+                parseTokenEndpointResponse(body)?.let { (tok, cid) ->
+                    accessToken = tok
+                    clientId = cid ?: clientId
+                }
+            }
+        }
+
+        // Strategy 4: Root open.spotify.com SSR page with curl UA
+        if (accessToken == null) {
+            httpGet(
+                url = "https://open.spotify.com/",
+                userAgent = SSR_CURL_USER_AGENT,
+            )?.let { rootHtml ->
+                cacheSessionTokenFromHtml(rootHtml)?.let { (tok, cid) ->
+                    accessToken = tok
+                    clientId = cid ?: clientId
                 }
             }
         }
@@ -361,6 +441,9 @@ object SpotifyCatalogClient {
         }
         return finalToken to clientToken
     }
+
+    private fun ensureAnonymousSpotifyTokens(): Pair<String, String?>? =
+        acquireAnonymousSessionTokens()
 
     private fun fetchSpotifyCanvasViaGateway(
         spotifyTrackId: String,

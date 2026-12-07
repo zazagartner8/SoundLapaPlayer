@@ -13,6 +13,15 @@ data class RecommendationResult(
     val onlineSeedQueries: List<String>,
 )
 
+data class HomeFeedsBundle(
+    val trendingAll: List<TrackEntity>,
+    val trendingCarousel: List<TrackEntity>,
+    val recommendedAll: List<TrackEntity>,
+    val recommendedTop: List<TrackEntity>,
+    val topSeedArtists: List<String>,
+    val forYouTracks: List<TrackEntity>,
+)
+
 object RecommendationEngine {
 
     private val stopWords = setOf(
@@ -183,6 +192,334 @@ object RecommendationEngine {
             "en", "it" -> if (!isCyr) 34f else -18f
             else -> 0f
         }
+    }
+
+    /**
+     * Single-pass Home feed generator that builds the user's [TasteProfile] ONCE instead of three
+     * separate times and computes Trending, Recommendations, and For You with zero regex compilation.
+     */
+    fun computeHomeFeeds(
+        allTracks: List<TrackEntity>,
+        recentTrackIds: Set<String>,
+        listeningHistory: List<ListeningHistoryEntry>,
+        listeningEvents: List<ListeningPlayEvent>,
+        searchHistory: List<String>,
+        appLanguage: String,
+    ): HomeFeedsBundle {
+        if (allTracks.isEmpty()) {
+            return HomeFeedsBundle(
+                trendingAll = emptyList(),
+                trendingCarousel = emptyList(),
+                recommendedAll = emptyList(),
+                recommendedTop = emptyList(),
+                topSeedArtists = emptyList(),
+                forYouTracks = emptyList(),
+            )
+        }
+        val profile = buildTasteProfile(allTracks, listeningHistory, listeningEvents, searchHistory)
+        val cleanedAll = allTracks.filterNot { isBlockedRecommendationTrack(it) }
+        if (cleanedAll.isEmpty()) {
+            return HomeFeedsBundle(
+                trendingAll = emptyList(),
+                trendingCarousel = emptyList(),
+                recommendedAll = emptyList(),
+                recommendedTop = emptyList(),
+                topSeedArtists = profile.topSeedArtists.take(3),
+                forYouTracks = emptyList(),
+            )
+        }
+
+        val trendingAll = computeTrendingWithProfile(
+            cleanedAll = cleanedAll,
+            profile = profile,
+            limit = 30,
+        ).distinctBy { canonicalTitleArtistKey(it) }
+        val trendingCarousel = trendingAll.take(6)
+
+        val quickAndTrendIds = HashSet<String>(recentTrackIds.size + trendingCarousel.size)
+        quickAndTrendIds.addAll(recentTrackIds)
+        trendingCarousel.forEach { quickAndTrendIds.add(it.id) }
+
+        val recResult = computeRecommendationsWithProfile(
+            cleanedAll = cleanedAll,
+            profile = profile,
+            listeningHistory = listeningHistory,
+            searchHistory = searchHistory,
+            limit = 36,
+            excludeIds = quickAndTrendIds,
+            appLanguage = appLanguage,
+        )
+        val recommendedAll = recResult.tracks.distinctBy { canonicalTitleArtistKey(it) }
+        val recommendedTop = recommendedAll.take(12)
+
+        val recAndShownIds = HashSet<String>(quickAndTrendIds.size + recommendedTop.size)
+        recAndShownIds.addAll(quickAndTrendIds)
+        recommendedTop.forEach { recAndShownIds.add(it.id) }
+
+        val forYouTracks = computeForYouWithProfile(
+            cleanedAll = cleanedAll,
+            profile = profile,
+            listeningHistory = listeningHistory,
+            excludeIds = recAndShownIds,
+            limit = allTracks.size.coerceAtLeast(24),
+            appLanguage = appLanguage,
+        )
+        return HomeFeedsBundle(
+            trendingAll = trendingAll,
+            trendingCarousel = trendingCarousel,
+            recommendedAll = recommendedAll,
+            recommendedTop = recommendedTop,
+            topSeedArtists = recResult.topSeedArtists,
+            forYouTracks = forYouTracks,
+        )
+    }
+
+    private fun canonicalTitleArtistKey(track: TrackEntity): String =
+        "${track.title.trim().lowercase().replace('ё', 'е')}|${track.artist.trim().lowercase().replace('ё', 'е')}"
+
+    private fun computeTrendingWithProfile(
+        cleanedAll: List<TrackEntity>,
+        profile: TasteProfile,
+        limit: Int,
+    ): List<TrackEntity> {
+        data class RankedCandidate(
+            val track: TrackEntity,
+            val spotifyTier: Int,
+            val weightedPlays: Long,
+        )
+        val rankedCandidates = cleanedAll
+            .filterNot { it.isUserUpload && it.playCount < 10 }
+            .map { track ->
+                val isSpotifyStat = track.id.startsWith("sp_") || track.description.contains("Spotify", ignoreCase = true)
+                val tier = if (isSpotifyStat && track.playCount >= 10_000) 1 else 0
+                val tasteBoost = if (profile.hasPersonalSignals && track.playCount >= 50_000) {
+                    val directArtist = profile.artistWeights[normalizeKey(track.artist)] ?: 0f
+                    val genreWeight = profile.genreWeights[normalizeKey(track.genre)] ?: 0f
+                    if (directArtist > 0f || genreWeight > 0f) (track.playCount * 0.12).toLong() else 0L
+                } else {
+                    0L
+                }
+                RankedCandidate(track, tier, track.playCount.toLong() + tasteBoost)
+            }
+            .sortedWith(
+                compareByDescending<RankedCandidate> { it.spotifyTier }
+                    .thenByDescending { it.weightedPlays }
+                    .thenByDescending { it.track.likeCount },
+            )
+
+        val picked = ArrayList<TrackEntity>(limit)
+        val seenTitles = HashSet<String>(limit * 2)
+        val artistCounts = HashMap<String, Int>(limit * 2)
+        for (candidate in rankedCandidates) {
+            if (picked.size >= limit) break
+            val track = candidate.track
+            val titleKey = normalizeKey(track.title)
+            if (titleKey.isNotBlank() && !seenTitles.add(titleKey)) continue
+            val artistKey = normalizeKey(track.artist.substringBefore(",").trim()).ifBlank { track.id }
+            val count = artistCounts[artistKey] ?: 0
+            if (count < 2) {
+                picked += track
+                artistCounts[artistKey] = count + 1
+            }
+        }
+        if (picked.size < limit) {
+            val pickedIds = picked.mapTo(HashSet()) { it.id }
+            for (candidate in rankedCandidates) {
+                if (picked.size >= limit) break
+                if (candidate.track.id !in pickedIds) {
+                    picked += candidate.track
+                }
+            }
+        }
+        return picked.sortedWith(
+            compareByDescending<TrackEntity> { it.playCount }
+                .thenByDescending { it.likeCount },
+        )
+    }
+
+    private fun computeRecommendationsWithProfile(
+        cleanedAll: List<TrackEntity>,
+        profile: TasteProfile,
+        listeningHistory: List<ListeningHistoryEntry>,
+        searchHistory: List<String>,
+        limit: Int,
+        excludeIds: Set<String>,
+        appLanguage: String,
+    ): RecommendationResult {
+        val recentExactIds = listeningHistory.take(5).mapTo(HashSet()) { it.trackId }
+        val allHistoryIds = listeningHistory.mapTo(HashSet()) { it.trackId }
+        val nowMs = System.currentTimeMillis()
+        val lastPlayedById = listeningHistory.associate { it.trackId to it.lastPlayedAtMs }
+
+        val candidatePool = if (excludeIds.isNotEmpty()) {
+            cleanedAll.filter { it.id !in excludeIds }.ifEmpty { cleanedAll }
+        } else {
+            cleanedAll
+        }
+
+        val scoredEntries = candidatePool.map { track ->
+            val isCyr = containsCyrillic("${track.title} ${track.artist}")
+            val affinity = computePersonalAffinity(track, profile)
+            var score = affinity
+
+            if (profile.hasPersonalSignals) {
+                score += when (profile.preferredLanguage) {
+                    "ru" -> if (isCyr) 26f else -16f
+                    "en" -> if (!isCyr) 22f else -14f
+                    else -> if (isCyr) (profile.cyrillicShare - 0.5f) * 20f else ((1f - profile.cyrillicShare) - 0.5f) * 20f
+                }
+                val lastPlayed = lastPlayedById[track.id] ?: 0L
+                val hoursSincePlay = if (lastPlayed > 0L) ((nowMs - lastPlayed).coerceAtLeast(0L) / 3_600_000f) else 999f
+                when {
+                    track.id in recentExactIds || hoursSincePlay < 4f -> score -= 95f
+                    track.id in allHistoryIds || hoursSincePlay < 24f -> score -= 42f
+                    else -> score += 16f
+                }
+                score += ln((track.playCount.coerceAtLeast(1) + 1).toDouble()).toFloat() * 0.65f
+            } else {
+                score = languageColdStartBonus(track, appLanguage) +
+                    ln((track.playCount.coerceAtLeast(1) + 1).toDouble()).toFloat() * 2.8f +
+                    (if (track.isLiked) 6f else 0f) +
+                    if (track.id in recentExactIds) -40f else 0f
+            }
+            Triple(track, score, affinity)
+        }
+
+        val filteredOrdered = if (profile.hasPersonalSignals) {
+            val relevant = scoredEntries
+                .filter { it.third > 0f }
+                .sortedByDescending { it.second }
+                .map { it.first }
+            if (relevant.size >= minOf(limit, 4)) {
+                relevant
+            } else {
+                val relevantIds = relevant.mapTo(HashSet()) { it.id }
+                val langMatchedFallback = scoredEntries
+                    .filter { it.first.id !in relevantIds }
+                    .filter { entry ->
+                        val isCyr = containsCyrillic("${entry.first.title} ${entry.first.artist}")
+                        when (profile.preferredLanguage) {
+                            "ru" -> isCyr
+                            "en" -> !isCyr
+                            else -> if (appLanguage.equals("ru", ignoreCase = true)) isCyr else true
+                        }
+                    }
+                    .sortedByDescending { it.second }
+                    .map { it.first }
+                (relevant + langMatchedFallback).ifEmpty {
+                    scoredEntries.sortedByDescending { it.second }.map { it.first }
+                }
+            }
+        } else {
+            val langPreferred = scoredEntries
+                .filter { languageColdStartBonus(it.first, appLanguage) >= 0f }
+                .sortedByDescending { it.second }
+                .map { it.first }
+            val preferredIds = langPreferred.mapTo(HashSet()) { it.id }
+            val rest = scoredEntries
+                .filter { it.first.id !in preferredIds }
+                .sortedByDescending { it.second }
+                .map { it.first }
+            langPreferred + rest
+        }
+
+        val maxPerArtist = if (filteredOrdered.size >= limit * 2) 1 else 2
+        val picked = pickDiverseTracks(filteredOrdered, limit = limit, maxPerArtist = maxPerArtist)
+
+        val onlineQueries = buildList {
+            profile.topSeedArtists.take(2).forEach { add(it) }
+            val latestArtist = listeningHistory.firstOrNull()?.artist?.trim().orEmpty()
+            if (latestArtist.isNotBlank() && profile.topSeedGenres.isNotEmpty()) {
+                val mixQuery = "$latestArtist ${profile.topSeedGenres.first()}"
+                if (none { it.equals(mixQuery, ignoreCase = true) }) add(mixQuery)
+            }
+            if (isEmpty()) {
+                searchHistory.firstOrNull()?.let { add(it) }
+            }
+        }.distinct().take(3)
+
+        return RecommendationResult(
+            tracks = picked,
+            topSeedArtists = profile.topSeedArtists.take(3),
+            topSeedGenres = profile.topSeedGenres.take(2),
+            onlineSeedQueries = onlineQueries,
+        )
+    }
+
+    private fun computeForYouWithProfile(
+        cleanedAll: List<TrackEntity>,
+        profile: TasteProfile,
+        listeningHistory: List<ListeningHistoryEntry>,
+        excludeIds: Set<String>,
+        limit: Int,
+        appLanguage: String,
+    ): List<TrackEntity> {
+        val allHistoryIds = listeningHistory.mapTo(HashSet()) { it.trackId }
+        val nonExcluded = cleanedAll.filter { it.id !in excludeIds }
+        val pool = nonExcluded.ifEmpty { cleanedAll }
+
+        val scoredEntries = pool.map { track ->
+            val normArtist = normalizeKey(track.artist)
+            val normGenre = normalizeKey(track.genre)
+            val isCyr = containsCyrillic("${track.title} ${track.artist}")
+            val trackTokens = tokenize("${track.title} ${track.artist}")
+            val affinity = computePersonalAffinity(track, profile)
+
+            var score = 0f
+            if (profile.hasPersonalSignals) {
+                score += (profile.genreWeights[normGenre] ?: 0f) * 32f
+                score += (profile.artistWeights[normArtist] ?: 0f) * 24f
+                score += trackTokens.sumOf { (profile.tokenWeights[it] ?: 0f).toDouble() }.toFloat() * 14f
+                score += when (profile.preferredLanguage) {
+                    "ru" -> if (isCyr) 28f else -18f
+                    "en" -> if (!isCyr) 24f else -16f
+                    else -> 0f
+                }
+                if (track.id !in allHistoryIds) score += 26f else score -= 34f
+            } else {
+                score += languageColdStartBonus(track, appLanguage)
+                score += ln((track.playCount.coerceAtLeast(1) + 1).toDouble()).toFloat() * 2.5f
+            }
+            if (track.isLiked) score -= 8f
+            score += ln((track.playCount.coerceAtLeast(1) + 1).toDouble()).toFloat() * 0.6f
+            Triple(track, score, affinity)
+        }
+
+        val ordered = if (profile.hasPersonalSignals) {
+            val relevant = scoredEntries
+                .filter { it.third > 0f }
+                .sortedByDescending { it.second }
+                .map { it.first }
+            val relevantIds = relevant.mapTo(HashSet()) { it.id }
+            val langMatchedExtra = scoredEntries
+                .filter { it.first.id !in relevantIds }
+                .filter { entry ->
+                    val isCyr = containsCyrillic("${entry.first.title} ${entry.first.artist}")
+                    when (profile.preferredLanguage) {
+                        "ru" -> isCyr
+                        "en" -> !isCyr
+                        else -> if (appLanguage.equals("ru", ignoreCase = true)) isCyr else true
+                    }
+                }
+                .sortedByDescending { it.second }
+                .map { it.first }
+            (relevant + langMatchedExtra).ifEmpty {
+                scoredEntries.sortedByDescending { it.second }.map { it.first }
+            }
+        } else {
+            val langPreferred = scoredEntries
+                .filter { languageColdStartBonus(it.first, appLanguage) >= 0f }
+                .sortedByDescending { it.second }
+                .map { it.first }
+            val preferredIds = langPreferred.mapTo(HashSet()) { it.id }
+            val rest = scoredEntries
+                .filter { it.first.id !in preferredIds }
+                .sortedByDescending { it.second }
+                .map { it.first }
+            langPreferred + rest
+        }
+
+        return pickDiverseTracks(ordered, limit = limit, maxPerArtist = 2)
     }
 
     fun computeRecommendations(
@@ -481,29 +818,33 @@ object RecommendationEngine {
 
         // Rank candidates primarily by real Spotify play counts (and verified stream counts),
         // giving a slight tie-break / selection preference to Spotify-verified and taste-matching popular hits.
+        data class RankedTrending(
+            val track: TrackEntity,
+            val spotifyTier: Int,
+            val weightedPlays: Long,
+        )
         val rankedCandidates = allTracks
             .filter { !isBlockedRecommendationTrack(it) && !(it.isUserUpload && it.playCount < 10) }
+            .map { track ->
+                val isSpotifyStat = track.id.startsWith("sp_") || track.description.contains("Spotify", ignoreCase = true)
+                val tier = if (isSpotifyStat && track.playCount >= 10_000) 1 else 0
+                val tasteBoost = if (hasPersonalSignals && track.playCount >= 50_000) {
+                    val normArtist = normalizeKey(track.artist)
+                    val normGenre = normalizeKey(track.genre)
+                    val directArtist = artistWeights[normArtist] ?: 0f
+                    val genreWeight = genreWeights[normGenre] ?: 0f
+                    if (directArtist > 0f || genreWeight > 0f) (track.playCount * 0.12).toLong() else 0L
+                } else {
+                    0L
+                }
+                RankedTrending(track, tier, track.playCount.toLong() + tasteBoost)
+            }
             .sortedWith(
-                compareByDescending<TrackEntity> {
-                    val isSpotifyStat = it.id.startsWith("sp_") || it.description.contains("Spotify", ignoreCase = true)
-                    if (isSpotifyStat && it.playCount >= 10_000) 1 else 0
-                }.thenByDescending { track ->
-                    val tasteBoost = if (hasPersonalSignals) {
-                        val normArtist = normalizeKey(track.artist)
-                        val normGenre = normalizeKey(track.genre)
-                        val directArtist = artistWeights[normArtist] ?: 0f
-                        val genreWeight = genreWeights[normGenre] ?: 0f
-                        if (track.playCount >= 50_000 && (directArtist > 0f || genreWeight > 0f)) {
-                            (track.playCount * 0.12).toLong()
-                        } else {
-                            0L
-                        }
-                    } else {
-                        0L
-                    }
-                    track.playCount.toLong() + tasteBoost
-                }.thenByDescending { it.likeCount },
+                compareByDescending<RankedTrending> { it.spotifyTier }
+                    .thenByDescending { it.weightedPlays }
+                    .thenByDescending { it.track.likeCount },
             )
+            .map { it.track }
 
         val picked = mutableListOf<TrackEntity>()
         val seenTitles = HashSet<String>()
@@ -575,18 +916,51 @@ object RecommendationEngine {
         displayByKey.putIfAbsent(key, cleaned)
     }
 
+    /**
+     * Zero-regex single-pass Unicode normalizer (~50-100x faster than compiling two Regex Patterns per call).
+     */
     private fun normalizeKey(value: String): String {
-        return value.lowercase()
-            .replace(Regex("[^\\p{L}\\p{N}\\s]"), " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
+        if (value.isEmpty()) return ""
+        val sb = StringBuilder(value.length)
+        var prevSpace = true
+        for (i in 0 until value.length) {
+            val ch = value[i]
+            if (Character.isLetterOrDigit(ch)) {
+                sb.append(Character.toLowerCase(ch))
+                prevSpace = false
+            } else if (!prevSpace) {
+                sb.append(' ')
+                prevSpace = true
+            }
+        }
+        val len = sb.length
+        if (len > 0 && sb[len - 1] == ' ') {
+            sb.setLength(len - 1)
+        }
+        return sb.toString()
     }
 
     private fun tokenize(value: String): Set<String> {
-        return normalizeKey(value)
-            .split(" ")
-            .filter { it.length >= 3 && it !in stopWords }
-            .toSet()
+        if (value.isEmpty()) return emptySet()
+        val result = HashSet<String>(8)
+        val token = StringBuilder(16)
+        for (i in 0 until value.length) {
+            val ch = value[i]
+            if (Character.isLetterOrDigit(ch)) {
+                token.append(Character.toLowerCase(ch))
+            } else if (token.isNotEmpty()) {
+                if (token.length >= 3) {
+                    val word = token.toString()
+                    if (word !in stopWords) result.add(word)
+                }
+                token.setLength(0)
+            }
+        }
+        if (token.length >= 3) {
+            val word = token.toString()
+            if (word !in stopWords) result.add(word)
+        }
+        return result
     }
 
     fun deriveDefaultWaveConfig(

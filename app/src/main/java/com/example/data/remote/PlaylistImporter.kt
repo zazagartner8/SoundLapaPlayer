@@ -24,12 +24,15 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.schabi.newpipe.extractor.ListExtractor
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
+import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.util.Base64
@@ -51,6 +54,7 @@ data class ParsedPlaylistPayload(
     val queries: List<ImportedTrackQuery> = emptyList(),
     val directTracks: List<TrackEntity> = emptyList(),
     val coverArtUrl: String? = null,
+    val warningNote: String? = null,
 )
 
 data class PlaylistImportResult(
@@ -59,6 +63,7 @@ data class PlaylistImportResult(
     val sourceLabel: String,
     val totalFound: Int,
     val importedCount: Int,
+    val warningNote: String? = null,
 )
 
 class PlaylistImporter(
@@ -66,12 +71,14 @@ class PlaylistImporter(
     private val dao: SoundLapaDao,
     private val audiusRepository: AudiusRepository,
 ) {
-    private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .followSslRedirects(true)
-        .build()
+    private val httpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
 
     suspend fun importFromInput(
         rawInput: String,
@@ -148,34 +155,125 @@ class PlaylistImporter(
             val resolvedSpotifyUrl = resolveSpotifyCanonicalUrl(url)
             val parsedRef = parseSpotifyResourceRef(resolvedSpotifyUrl)
                 ?: throw IllegalArgumentException("Поддерживаются ссылки Spotify на плейлист, альбом или трек")
+            val kind = parsedRef.first
+            val id = parsedRef.second
+            val fallbackName = customName ?: "Spotify Импорт"
 
-            // 1a. Try full Web API pagination with anonymous web token for entire large playlists (>100 tracks)
-            val apiPayload = runCatching {
-                fetchFullSpotifyPlaylistViaWebToken(
-                    kind = parsedRef.first,
-                    id = parsedRef.second,
-                    fallbackName = customName ?: "Spotify Импорт",
-                )
-            }.getOrNull()
-            if (apiPayload != null && apiPayload.queries.isNotEmpty()) {
-                return apiPayload
+            val embedUrl = "https://open.spotify.com/embed/$kind/$id"
+            val embedHtml = fetchHtmlText(embedUrl)
+            val ssrHtml = fetchHtmlWithUserAgent(resolvedSpotifyUrl, "curl/8.5.0")
+
+            val embedPayload = embedHtml?.let { parseSpotifyEmbedHtml(it, fallbackName) }
+                ?.takeIf { it.queries.isNotEmpty() }
+            val ssrPayload = ssrHtml?.let { parseSpotifyEmbedHtml(it, fallbackName) }
+                ?.takeIf { it.queries.isNotEmpty() }
+
+            // 1a. Acquire anonymous Spotify Bearer + Client-Token from SSR/embed/token endpoints
+            val tokens = SpotifyCatalogClient.acquireAnonymousSessionTokens(
+                spotifyPageUrl = resolvedSpotifyUrl,
+                htmlHint = ssrHtml ?: embedHtml,
+            )
+
+            // 1b. Try full Spotify Web API pagination (>100 tracks)
+            val apiPayload = if (tokens != null) {
+                runCatching {
+                    fetchFullSpotifyPlaylistViaWebToken(
+                        kind = kind,
+                        id = id,
+                        accessToken = tokens.first,
+                        clientToken = tokens.second,
+                        fallbackName = fallbackName,
+                    )
+                }.getOrNull()?.takeIf { it.queries.isNotEmpty() }
+            } else {
+                null
             }
 
-            // 1b. Fallback to Spotify embed page (__NEXT_DATA__) + main page initial-state
-            val embedUrl = "https://open.spotify.com/embed/${parsedRef.first}/${parsedRef.second}"
-            val embedHtml = fetchHtmlText(embedUrl)
-            if (embedHtml != null) {
-                val parsed = parseSpotifyEmbedHtml(embedHtml, customName ?: "Spotify Импорт")
-                if (parsed.queries.isNotEmpty()) {
-                    return parsed
+            // 1c. If playlist and Web API returned null or <=100 tracks, also try Pathfinder GraphQL pagination
+            val pathfinderPayload = if (
+                kind == "playlist" &&
+                tokens != null &&
+                (apiPayload == null || apiPayload.queries.size <= 100)
+            ) {
+                runCatching {
+                    fetchSpotifyPlaylistViaPathfinder(
+                        playlistId = id,
+                        accessToken = tokens.first,
+                        clientToken = tokens.second,
+                        fallbackName = fallbackName,
+                    )
+                }.getOrNull()?.takeIf { it.queries.isNotEmpty() }
+            } else {
+                null
+            }
+
+            val bestDirectApi = listOfNotNull(apiPayload, pathfinderPayload)
+                .maxByOrNull { it.queries.size }
+            val bestHtml = listOfNotNull(ssrPayload, embedPayload)
+                .maxByOrNull { it.queries.size }
+
+            // 1d. If playlist is still empty or capped at <=100 tracks (Spotify TOTP / embed 100-track wall),
+            // harvest a live Web Player session via offscreen WebView to capture fresh Bearer + Client-Token
+            // + live Pathfinder v2 sha256Hash and paginate ALL tracks (>100 up to MAX_IMPORT_TRACKS).
+            val shouldHarvestWebSession = kind == "playlist" &&
+                (bestDirectApi == null || bestDirectApi.queries.size <= 100) &&
+                (bestHtml == null || bestHtml.queries.size >= 100 || bestHtml.queries.isEmpty())
+
+            var harvestedApiPayload: ParsedPlaylistPayload? = null
+            var harvestedPathfinderPayload: ParsedPlaylistPayload? = null
+            if (shouldHarvestWebSession) {
+                val canonicalPlaylistUrl = "https://open.spotify.com/playlist/$id"
+                val harvested = runCatching {
+                    SpotifyWebSessionHarvester.harvestSession(
+                        context = context,
+                        playlistUrl = canonicalPlaylistUrl,
+                    )
+                }.getOrNull()
+
+                if (harvested != null) {
+                    harvestedPathfinderPayload = runCatching {
+                        fetchSpotifyPlaylistViaPathfinder(
+                            playlistId = id,
+                            accessToken = harvested.accessToken,
+                            clientToken = harvested.clientToken,
+                            fallbackName = fallbackName,
+                            harvestedQuery = harvested.pathfinderQuery,
+                        )
+                    }.getOrNull()?.takeIf { it.queries.isNotEmpty() }
+
+                    if (harvestedPathfinderPayload == null || harvestedPathfinderPayload.queries.size <= 100) {
+                        harvestedApiPayload = runCatching {
+                            fetchFullSpotifyPlaylistViaWebToken(
+                                kind = kind,
+                                id = id,
+                                accessToken = harvested.accessToken,
+                                clientToken = harvested.clientToken,
+                                fallbackName = fallbackName,
+                            )
+                        }.getOrNull()?.takeIf { it.queries.isNotEmpty() }
+                    }
                 }
             }
 
-            val pageHtml = fetchHtmlText(resolvedSpotifyUrl)
-            if (pageHtml != null) {
-                val parsed = parseSpotifyEmbedHtml(pageHtml, customName ?: "Spotify Импорт")
-                if (parsed.queries.isNotEmpty()) {
-                    return parsed
+            val bestApi = listOfNotNull(
+                bestDirectApi,
+                harvestedPathfinderPayload,
+                harvestedApiPayload,
+            ).maxByOrNull { it.queries.size }
+
+            val winner = listOfNotNull(bestApi, bestHtml)
+                .maxByOrNull { it.queries.size }
+
+            if (winner != null && winner.queries.isNotEmpty()) {
+                val likelyTruncatedAt100 = kind == "playlist" &&
+                    winner.queries.size == 100 &&
+                    (bestApi == null || bestApi.queries.size <= 100)
+                return if (likelyTruncatedAt100) {
+                    winner.copy(
+                        warningNote = "Spotify ограничил анонимный доступ 100 треками в этом регионе или плейлист защищён. Для полного импорта (>100) экспортируйте плейлист в CSV (Exportify).",
+                    )
+                } else {
+                    winner
                 }
             }
 
@@ -198,29 +296,69 @@ class PlaylistImporter(
             }
         }
 
-        // 3. YouTube / YouTube Music playlist (with full pagination up to MAX_IMPORT_TRACKS)
-        if ((lower.contains("youtube.com") || lower.contains("youtu.be")) && lower.contains("list=")) {
-            FullStreamResolver.ensureInitialized()
-            val extractor = ServiceList.YouTube.getPlaylistExtractor(url)
-            extractor.fetchPage()
-            val playlistTitle = customName?.takeIf { it.isNotBlank() }
-                ?: extractor.name?.takeIf { it.isNotBlank() }
-                ?: "YouTube Импорт"
-            val items = collectAllPlaylistItems(extractor, maxItems = MAX_IMPORT_TRACKS)
-            val tracks = items.mapNotNull { FullStreamResolver.mapStreamItemToTrack(it, isYouTube = true) }
-            val playlistCover = FullStreamResolver.upgradeArtworkUrl(extractor.thumbnails.lastOrNull()?.url)
-                ?: tracks.firstOrNull()?.coverArtPath
-            if (tracks.isNotEmpty()) {
-                return ParsedPlaylistPayload(
+        // 2b. Yandex Music public playlist handler (full tracklist >100 tracks)
+        val yandexMatch = Regex(
+            "https?://music\\.yandex\\.(?:ru|com|by|kz|uz)/(?:users/([^/?#]+)/playlists/(\\d+)|iframe/playlist/([^/?#]+)/(\\d+))",
+            RegexOption.IGNORE_CASE,
+        ).find(url)
+        if (yandexMatch != null) {
+            val owner = yandexMatch.groupValues[1].ifBlank { yandexMatch.groupValues[3] }
+            val kind = yandexMatch.groupValues[2].ifBlank { yandexMatch.groupValues[4] }
+            val ymPayload = fetchYandexMusicPlaylist(owner, kind, customName ?: "Яндекс Музыка")
+            if (ymPayload != null && ymPayload.queries.isNotEmpty()) {
+                return ymPayload
+            }
+        }
+
+        // 3. YouTube / YouTube Music playlist (normalized + NewPipe retry + Innertube continuation fallback)
+        val ytListId = extractYouTubePlaylistId(url)
+        if (ytListId != null) {
+            val canonicalYtUrl = "https://www.youtube.com/playlist?list=$ytListId"
+            val newPipeResult = runCatching {
+                FullStreamResolver.ensureInitialized()
+                val extractor = ServiceList.YouTube.getPlaylistExtractor(canonicalYtUrl)
+                extractor.fetchPage()
+                val playlistTitle = customName?.takeIf { it.isNotBlank() }
+                    ?: extractor.name?.takeIf { it.isNotBlank() }
+                    ?: "YouTube Импорт"
+                val items = collectAllPlaylistItems(extractor, maxItems = MAX_IMPORT_TRACKS)
+                val tracks = items.mapNotNull { FullStreamResolver.mapStreamItemToTrack(it, isYouTube = true) }
+                val playlistCover = FullStreamResolver.upgradeArtworkUrl(extractor.thumbnails.lastOrNull()?.url)
+                    ?: tracks.firstOrNull()?.coverArtPath
+                ParsedPlaylistPayload(
                     playlistName = playlistTitle,
                     sourceLabel = "YouTube Music",
                     directTracks = tracks,
                     coverArtUrl = playlistCover,
                 )
+            }.getOrNull()
+
+            // YouTube page 1 is always 100 items: if NewPipe failed or stopped at <=100, run direct Innertube continuation
+            val innertubeResult = if (newPipeResult == null || newPipeResult.directTracks.size <= 100) {
+                runCatching {
+                    fetchYouTubePlaylistViaInnertube(
+                        listId = ytListId,
+                        fallbackName = customName?.takeIf { it.isNotBlank() }
+                            ?: newPipeResult?.playlistName
+                            ?: "YouTube Импорт",
+                        maxItems = MAX_IMPORT_TRACKS,
+                    )
+                }.getOrNull()
+            } else {
+                null
+            }
+
+            val bestYt = listOfNotNull(newPipeResult, innertubeResult)
+                .filter { it.directTracks.isNotEmpty() }
+                .maxByOrNull { it.directTracks.size }
+            if (bestYt != null) {
+                return bestYt.copy(
+                    coverArtUrl = bestYt.coverArtUrl ?: newPipeResult?.coverArtUrl ?: bestYt.directTracks.firstOrNull()?.coverArtPath,
+                )
             }
         }
 
-        // 4. SoundCloud playlist / set (with pagination)
+        // 4. SoundCloud playlist / set (with retry-backed pagination)
         if (lower.contains("soundcloud.com") && (lower.contains("/sets/") || lower.contains("/albums/"))) {
             FullStreamResolver.ensureInitialized()
             val extractor = ServiceList.SoundCloud.getPlaylistExtractor(url)
@@ -295,35 +433,107 @@ class PlaylistImporter(
         maxItems: Int,
     ): List<StreamInfoItem> {
         val collected = mutableListOf<StreamInfoItem>()
+        val seenUrls = HashSet<String>()
+        val seenPageKeys = HashSet<String>()
         var page = extractor.initialPage
         while (collected.size < maxItems) {
             val pageStreams = page.items.filterIsInstance<StreamInfoItem>()
-            collected += pageStreams
+            for (item in pageStreams) {
+                val urlKey = item.url?.trim().orEmpty()
+                if (urlKey.isNotEmpty() && !seenUrls.add(urlKey)) continue
+                collected += item
+                if (collected.size >= maxItems) break
+            }
             if (collected.size >= maxItems || !page.hasNextPage()) break
             val nextPage = page.nextPage ?: break
-            page = runCatching { extractor.getPage(nextPage) }.getOrNull() ?: break
+            val pageKey = "${nextPage.url.orEmpty()}|${nextPage.id.orEmpty()}"
+            if (pageKey != "|" && !seenPageKeys.add(pageKey)) break
+
+            var fetchedNext: ListExtractor.InfoItemsPage<StreamInfoItem>? = null
+            for (attempt in 1..3) {
+                fetchedNext = runCatching { extractor.getPage(nextPage) }.getOrNull()
+                if (fetchedNext != null) break
+                if (attempt < 3) {
+                    runCatching { Thread.sleep(350L * attempt) }
+                }
+            }
+            page = fetchedNext ?: break
         }
         return collected.take(maxItems)
+    }
+
+    private fun fetchYouTubePlaylistViaInnertube(
+        listId: String,
+        fallbackName: String,
+        maxItems: Int,
+    ): ParsedPlaylistPayload? {
+        val browseUrl = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false"
+        val clientContext = """{"client":{"clientName":"WEB","clientVersion":"2.20250501.00.00","hl":"en","gl":"US"}}"""
+        val firstBody = """{"context":$clientContext,"browseId":"VL$listId"}"""
+        val firstResp = postJsonText(browseUrl, firstBody) ?: return null
+        val firstRoot = runCatching { jsonParser.parseToJsonElement(firstResp).jsonObject }.getOrNull() ?: return null
+
+        val extractedTitle = (firstRoot["metadata"] as? JsonObject)
+            ?.get("playlistMetadataRenderer")?.let { it as? JsonObject }
+            ?.get("title")?.jsonPrimitive?.contentOrNull?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?: fallbackName
+
+        val tracks = mutableListOf<TrackEntity>()
+        val seenTrackIds = HashSet<String>()
+        val seenTokens = HashSet<String>()
+
+        fun appendFromRoot(root: JsonObject): String? {
+            val (pageTracks, nextToken) = extractYouTubeInnertubeItems(root)
+            for (t in pageTracks) {
+                if (tracks.size >= maxItems) break
+                if (seenTrackIds.add(t.id)) {
+                    tracks += t
+                }
+            }
+            return nextToken
+        }
+
+        var continuationToken = appendFromRoot(firstRoot)
+        while (!continuationToken.isNullOrBlank() && tracks.size < maxItems) {
+            if (!seenTokens.add(continuationToken)) break
+            val escapedToken = continuationToken.replace("\\", "\\\\").replace("\"", "\\\"")
+            val contBody = """{"context":$clientContext,"continuation":"$escapedToken"}"""
+            var contResp: String? = null
+            for (attempt in 1..2) {
+                contResp = postJsonText(browseUrl, contBody)
+                if (!contResp.isNullOrBlank()) break
+                if (attempt < 2) runCatching { Thread.sleep(350L) }
+            }
+            if (contResp.isNullOrBlank()) break
+            val contRoot = runCatching { jsonParser.parseToJsonElement(contResp).jsonObject }.getOrNull() ?: break
+            continuationToken = appendFromRoot(contRoot)
+        }
+
+        if (tracks.isEmpty()) return null
+        return ParsedPlaylistPayload(
+            playlistName = extractedTitle,
+            sourceLabel = "YouTube Music",
+            directTracks = tracks.take(maxItems),
+            coverArtUrl = tracks.firstOrNull()?.coverArtPath,
+        )
     }
 
     private fun fetchFullSpotifyPlaylistViaWebToken(
         kind: String,
         id: String,
+        accessToken: String,
+        clientToken: String?,
         fallbackName: String,
     ): ParsedPlaylistPayload? {
         if (kind != "playlist" && kind != "album") return null
-        val tokenJson = fetchJsonText("https://open.spotify.com/get_access_token?reason=transport&productType=web_player")
-            ?: return null
-        val accessToken = runCatching {
-            jsonParser.parseToJsonElement(tokenJson).jsonObject["accessToken"]?.jsonPrimitive?.contentOrNull
-        }.getOrNull()?.takeIf { it.isNotBlank() } ?: return null
 
         val metaUrl = if (kind == "playlist") {
             "https://api.spotify.com/v1/playlists/$id?fields=name,images,tracks(total)"
         } else {
             "https://api.spotify.com/v1/albums/$id"
         }
-        val metaBody = fetchAuthorizedJsonText(metaUrl, accessToken) ?: return null
+        val metaBody = fetchAuthorizedJsonText(metaUrl, accessToken, clientToken) ?: return null
         val metaObj = runCatching { jsonParser.parseToJsonElement(metaBody).jsonObject }.getOrNull() ?: return null
         val collectionTitle = metaObj["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
             ?: fallbackName
@@ -331,17 +541,34 @@ class PlaylistImporter(
             ?.firstOrNull()
             ?.let { (it as? JsonObject)?.get("url")?.jsonPrimitive?.contentOrNull }
             ?.takeIf { it.isNotBlank() }
+        val expectedTotal = if (kind == "playlist") {
+            (metaObj["tracks"] as? JsonObject)?.get("total")?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0
+        } else {
+            metaObj["total_tracks"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0
+        }
 
         val queries = mutableListOf<ImportedTrackQuery>()
+        val pageSize = if (kind == "album") 50 else 100
         var offset = 0
-        val pageSize = 100
-        while (queries.size < MAX_IMPORT_TRACKS) {
-            val pageUrl = if (kind == "playlist") {
-                "https://api.spotify.com/v1/playlists/$id/tracks?offset=$offset&limit=$pageSize&fields=items(track(name,duration_ms,album(name,images),artists(name))),next"
-            } else {
-                "https://api.spotify.com/v1/albums/$id/tracks?offset=$offset&limit=$pageSize"
+        var nextUrl: String? = if (kind == "playlist") {
+            "https://api.spotify.com/v1/playlists/$id/tracks?offset=0&limit=$pageSize&additional_types=track&fields=total,next,items(track(name,duration_ms,explicit,album(name,images),artists(name)))"
+        } else {
+            "https://api.spotify.com/v1/albums/$id/tracks?offset=0&limit=$pageSize"
+        }
+        val visitedUrls = HashSet<String>()
+
+        while (nextUrl != null && queries.size < MAX_IMPORT_TRACKS) {
+            val currentUrl = nextUrl
+            if (!visitedUrls.add(currentUrl)) break
+
+            var body: String? = null
+            for (attempt in 1..2) {
+                body = fetchAuthorizedJsonText(currentUrl, accessToken, clientToken)
+                if (body != null) break
+                if (attempt < 2) runCatching { Thread.sleep(350L) }
             }
-            val body = fetchAuthorizedJsonText(pageUrl, accessToken) ?: break
+            if (body == null) break
+
             val root = runCatching { jsonParser.parseToJsonElement(body).jsonObject }.getOrNull() ?: break
             val items = root["items"] as? JsonArray ?: break
             if (items.isEmpty()) break
@@ -382,9 +609,20 @@ class PlaylistImporter(
                 if (queries.size >= MAX_IMPORT_TRACKS) break
             }
 
-            val hasNext = root["next"]?.jsonPrimitive?.contentOrNull != null
-            if (!hasNext || items.size < pageSize) break
-            offset += pageSize
+            offset += items.size
+            val pageTotal = root["total"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: expectedTotal
+            val apiNext = root["next"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("http") }
+            nextUrl = when {
+                apiNext != null -> apiNext
+                pageTotal > offset && items.isNotEmpty() -> {
+                    if (kind == "playlist") {
+                        "https://api.spotify.com/v1/playlists/$id/tracks?offset=$offset&limit=$pageSize&additional_types=track&fields=total,next,items(track(name,duration_ms,explicit,album(name,images),artists(name)))"
+                    } else {
+                        "https://api.spotify.com/v1/albums/$id/tracks?offset=$offset&limit=$pageSize"
+                    }
+                }
+                else -> null
+            }
         }
 
         return ParsedPlaylistPayload(
@@ -393,6 +631,167 @@ class PlaylistImporter(
             queries = queries,
             coverArtUrl = collectionCover,
         )
+    }
+
+    private fun fetchSpotifyPlaylistViaPathfinder(
+        playlistId: String,
+        accessToken: String,
+        clientToken: String?,
+        fallbackName: String,
+        harvestedQuery: SpotifyHarvestedPathfinderQuery? = null,
+    ): ParsedPlaylistPayload? {
+        val candidateSpecs = buildList {
+            if (harvestedQuery != null) {
+                add(harvestedQuery)
+                // If harvested query used v2 POST, also allow fallback to v2 POST with fetchPlaylistContents
+                if (!harvestedQuery.operationName.equals("fetchPlaylist", ignoreCase = true)) {
+                    add(
+                        SpotifyHarvestedPathfinderQuery(
+                            endpointUrl = "https://api-partner.spotify.com/pathfinder/v2/query",
+                            method = "POST",
+                            operationName = "fetchPlaylist",
+                            sha256Hash = "19ff1327c29e99c208c86d7a9d8f1929cfdf3d3202a0ff4253c821f1901aa94d",
+                        ),
+                    )
+                }
+            } else {
+                add(
+                    SpotifyHarvestedPathfinderQuery(
+                        endpointUrl = "https://api-partner.spotify.com/pathfinder/v2/query",
+                        method = "POST",
+                        operationName = "fetchPlaylist",
+                        sha256Hash = "19ff1327c29e99c208c86d7a9d8f1929cfdf3d3202a0ff4253c821f1901aa94d",
+                    ),
+                )
+                add(
+                    SpotifyHarvestedPathfinderQuery(
+                        endpointUrl = "https://api-partner.spotify.com/pathfinder/v2/query",
+                        method = "POST",
+                        operationName = "fetchPlaylistContents",
+                        sha256Hash = "7982b11e21535cd2594badc40030b745671b61a16b5afee43976d658a41f007c",
+                    ),
+                )
+            }
+            add(
+                SpotifyHarvestedPathfinderQuery(
+                    endpointUrl = "https://api-partner.spotify.com/pathfinder/v1/query",
+                    method = "GET",
+                    operationName = "fetchPlaylist",
+                    sha256Hash = "19ff1327c29e99c208c86d7a9d8f1929cfdf3d3202a0ff4253c821f1901aa94d",
+                ),
+            )
+            add(
+                SpotifyHarvestedPathfinderQuery(
+                    endpointUrl = "https://api-partner.spotify.com/pathfinder/v1/query",
+                    method = "GET",
+                    operationName = "fetchPlaylistContents",
+                    sha256Hash = "7982b11e21535cd2594badc40030b745671b61a16b5afee43976d658a41f007c",
+                ),
+            )
+        }
+
+        val queries = mutableListOf<ImportedTrackQuery>()
+        var playlistTitle = fallbackName
+        var playlistCover: String? = null
+        var workingSpec: SpotifyHarvestedPathfinderQuery? = null
+        var offset = 0
+        val pageSize = 100
+        var totalCount = Int.MAX_VALUE
+        var emptyRawPages = 0
+
+        while (queries.size < MAX_IMPORT_TRACKS && offset < totalCount) {
+            val candidates = if (workingSpec != null) listOf(workingSpec) else candidateSpecs
+            var pageRawCount = 0
+            var parsedAny = false
+
+            for (spec in candidates) {
+                val body = if (spec.method.equals("POST", ignoreCase = true) || spec.endpointUrl.contains("/v2/")) {
+                    val postJson = SpotifyWebSessionHarvester.buildPathfinderPostBody(
+                        playlistId = playlistId,
+                        operationName = spec.operationName,
+                        sha256Hash = spec.sha256Hash,
+                        offset = offset,
+                        limit = pageSize,
+                        templateVariablesJson = spec.templateVariablesJson,
+                    )
+                    postAuthorizedJsonText(
+                        url = spec.endpointUrl.ifBlank { "https://api-partner.spotify.com/pathfinder/v2/query" },
+                        jsonBody = postJson,
+                        bearerToken = accessToken,
+                        clientToken = clientToken,
+                    )
+                } else {
+                    val variables = if (spec.operationName == "fetchPlaylist") {
+                        """{"uri":"spotify:playlist:$playlistId","offset":$offset,"limit":$pageSize,"enableWatchFeedEntrypoint":false}"""
+                    } else {
+                        """{"uri":"spotify:playlist:$playlistId","offset":$offset,"limit":$pageSize}"""
+                    }
+                    val extensions = """{"persistedQuery":{"version":1,"sha256Hash":"${spec.sha256Hash}"}}"""
+                    val url = spec.endpointUrl.ifBlank { "https://api-partner.spotify.com/pathfinder/v1/query" } +
+                        "?operationName=${URLEncoder.encode(spec.operationName, "UTF-8")}" +
+                        "&variables=${URLEncoder.encode(variables, "UTF-8")}" +
+                        "&extensions=${URLEncoder.encode(extensions, "UTF-8")}"
+                    fetchAuthorizedJsonText(url, accessToken, clientToken)
+                } ?: continue
+
+                val parsedPage = SpotifyWebSessionHarvester.parsePathfinderPlaylistPage(body) ?: continue
+                workingSpec = spec
+                parsedAny = true
+                if (offset == 0) {
+                    parsedPage.playlistTitle?.let { playlistTitle = it }
+                    if (playlistCover == null) playlistCover = parsedPage.playlistCover
+                }
+                parsedPage.totalCount?.let { totalCount = it }
+
+                for (track in parsedPage.tracks) {
+                    if (queries.size >= MAX_IMPORT_TRACKS) break
+                    queries += track
+                }
+                pageRawCount = parsedPage.rawItemCount
+                offset += pageRawCount
+                break
+            }
+
+            if (!parsedAny) break
+            if (pageRawCount == 0) {
+                emptyRawPages++
+                if (emptyRawPages >= 1) break
+            } else {
+                emptyRawPages = 0
+            }
+        }
+
+        if (queries.isEmpty()) return null
+        return ParsedPlaylistPayload(
+            playlistName = playlistTitle,
+            sourceLabel = "Spotify",
+            queries = queries,
+            coverArtUrl = playlistCover,
+        )
+    }
+
+    private fun fetchYandexMusicPlaylist(
+        owner: String,
+        kind: String,
+        fallbackName: String,
+    ): ParsedPlaylistPayload? {
+        val encOwner = URLEncoder.encode(owner, "UTF-8")
+        val url = "https://music.yandex.ru/handlers/playlist.jsx?owner=$encOwner&kinds=$kind&light=false"
+        val body = runCatching {
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", FullStreamResolver.DEFAULT_BROWSER_USER_AGENT)
+                .header("Accept", "application/json, text/javascript, */*; q=0.01")
+                .header("Referer", "https://music.yandex.ru/users/$encOwner/playlists/$kind")
+                .header("X-Requested-With", "XMLHttpRequest")
+                .get()
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching null
+                resp.body?.string()
+            }
+        }.getOrNull() ?: return null
+        return parseYandexPlaylistJson(body, fallbackName)
     }
 
     private fun fetchDeezerCollection(
@@ -445,20 +844,33 @@ class PlaylistImporter(
             }
         }
 
-        // Paginate Deezer tracks endpoint when playlist/album has more tracks than the initial payload
+        // Paginate Deezer tracks endpoint by following "next" directly (Deezer may return 25/50/100 per page)
         val totalTracks = root["nb_tracks"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0
-        if (totalTracks > (initialTracks?.size ?: 0)) {
-            var offset = 0
-            val pageLimit = 100
-            while (queries.size < MAX_IMPORT_TRACKS) {
-                val pageJson = fetchJsonText("https://api.deezer.com/$kind/$id/tracks?index=$offset&limit=$pageLimit")
-                    ?: break
+        if (totalTracks > (initialTracks?.size ?: 0) || (initialTracks?.size ?: 0) >= 25) {
+            var nextUrl: String? = "https://api.deezer.com/$kind/$id/tracks?index=0&limit=100"
+            val visitedUrls = HashSet<String>()
+            var fetchedCount = 0
+            while (nextUrl != null && queries.size < MAX_IMPORT_TRACKS) {
+                val currentUrl = nextUrl
+                if (!visitedUrls.add(currentUrl)) break
+                var pageJson: String? = null
+                for (attempt in 1..2) {
+                    pageJson = fetchJsonText(currentUrl)
+                    if (pageJson != null) break
+                    if (attempt < 2) runCatching { Thread.sleep(300L) }
+                }
+                if (pageJson == null) break
                 val pageRoot = runCatching { jsonParser.parseToJsonElement(pageJson).jsonObject }.getOrNull() ?: break
                 val dataArr = pageRoot["data"] as? JsonArray ?: break
                 if (dataArr.isEmpty()) break
                 appendDeezerArray(dataArr)
-                if (dataArr.size < pageLimit || pageRoot["next"]?.jsonPrimitive?.contentOrNull == null) break
-                offset += pageLimit
+                fetchedCount += dataArr.size
+                val apiNext = pageRoot["next"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("http") }
+                nextUrl = when {
+                    apiNext != null -> apiNext
+                    totalTracks > fetchedCount -> "https://api.deezer.com/$kind/$id/tracks?index=$fetchedCount&limit=100"
+                    else -> null
+                }
             }
         }
         if (queries.isEmpty()) {
@@ -648,6 +1060,7 @@ class PlaylistImporter(
             sourceLabel = payload.sourceLabel,
             totalFound = payload.directTracks.size + payload.queries.size,
             importedCount = uniqueTracks.size,
+            warningNote = payload.warningNote,
         )
     }
 
@@ -674,11 +1087,14 @@ class PlaylistImporter(
         return trimmed
     }
 
-    private fun fetchHtmlText(url: String): String? {
+    private fun fetchHtmlText(url: String): String? =
+        fetchHtmlWithUserAgent(url, FullStreamResolver.DEFAULT_BROWSER_USER_AGENT)
+
+    private fun fetchHtmlWithUserAgent(url: String, userAgent: String): String? {
         return runCatching {
             val request = Request.Builder()
                 .url(url)
-                .header("User-Agent", FullStreamResolver.DEFAULT_BROWSER_USER_AGENT)
+                .header("User-Agent", userAgent)
                 .header("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8")
                 .get()
                 .build()
@@ -704,20 +1120,94 @@ class PlaylistImporter(
         }.getOrNull()
     }
 
-    private fun fetchAuthorizedJsonText(url: String, bearerToken: String): String? {
+    private fun postJsonText(url: String, jsonBody: String): String? {
         return runCatching {
             val request = Request.Builder()
                 .url(url)
-                .header("Authorization", "Bearer $bearerToken")
                 .header("User-Agent", FullStreamResolver.DEFAULT_BROWSER_USER_AGENT)
                 .header("Accept", "application/json")
-                .get()
+                .header("Content-Type", "application/json")
+                .header("Origin", "https://www.youtube.com")
+                .header("Referer", "https://www.youtube.com/")
+                .post(jsonBody.toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
             httpClient.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) return@runCatching null
                 response.body?.string()
             }
         }.getOrNull()
+    }
+
+    private fun fetchAuthorizedJsonText(
+        url: String,
+        bearerToken: String,
+        clientToken: String? = null,
+    ): String? {
+        for (attempt in 1..2) {
+            val result = runCatching {
+                val builder = Request.Builder()
+                    .url(url)
+                    .header("Authorization", "Bearer $bearerToken")
+                    .header("User-Agent", FullStreamResolver.DEFAULT_BROWSER_USER_AGENT)
+                    .header("Accept", "application/json")
+                    .header("app-platform", "WebPlayer")
+                    .header("Origin", "https://open.spotify.com")
+                    .header("Referer", "https://open.spotify.com/")
+                    .get()
+                if (!clientToken.isNullOrBlank()) {
+                    builder.header("Client-Token", clientToken)
+                }
+                httpClient.newCall(builder.build()).execute().use { response ->
+                    if (response.code == 429 && attempt < 2) {
+                        val retrySec = response.header("Retry-After")?.toLongOrNull()?.coerceIn(1L, 3L) ?: 1L
+                        Thread.sleep(retrySec * 1000L)
+                        return@runCatching null to true
+                    }
+                    if (!response.isSuccessful) return@runCatching null to false
+                    response.body?.string() to false
+                }
+            }.getOrDefault(null to false)
+            if (result.first != null) return result.first
+            if (!result.second) return null
+        }
+        return null
+    }
+
+    private fun postAuthorizedJsonText(
+        url: String,
+        jsonBody: String,
+        bearerToken: String,
+        clientToken: String? = null,
+    ): String? {
+        for (attempt in 1..2) {
+            val result = runCatching {
+                val builder = Request.Builder()
+                    .url(url)
+                    .header("Authorization", "Bearer $bearerToken")
+                    .header("User-Agent", FullStreamResolver.DEFAULT_BROWSER_USER_AGENT)
+                    .header("Accept", "application/json")
+                    .header("Content-Type", "application/json; charset=utf-8")
+                    .header("app-platform", "WebPlayer")
+                    .header("Origin", "https://open.spotify.com")
+                    .header("Referer", "https://open.spotify.com/")
+                    .post(jsonBody.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                if (!clientToken.isNullOrBlank()) {
+                    builder.header("Client-Token", clientToken)
+                }
+                httpClient.newCall(builder.build()).execute().use { response ->
+                    if (response.code == 429 && attempt < 2) {
+                        val retrySec = response.header("Retry-After")?.toLongOrNull()?.coerceIn(1L, 3L) ?: 1L
+                        Thread.sleep(retrySec * 1000L)
+                        return@runCatching null to true
+                    }
+                    if (!response.isSuccessful) return@runCatching null to false
+                    response.body?.string() to false
+                }
+            }.getOrDefault(null to false)
+            if (result.first != null) return result.first
+            if (!result.second) return null
+        }
+        return null
     }
 
     private fun resolveDisplayName(uri: Uri): String? {
@@ -734,7 +1224,7 @@ class PlaylistImporter(
 
     companion object {
         const val MAX_PLAYLIST_FILE_BYTES = 12 * 1024 * 1024
-        const val MAX_IMPORT_TRACKS = 1500
+        const val MAX_IMPORT_TRACKS = 5000
         const val EAGER_IMPORT_RESOLUTION_LIMIT = 10
         const val IMPORT_SEMAPHORE_CONCURRENCY = 12
         const val IMPORT_PER_TRACK_TIMEOUT_MS = 4500L
@@ -1056,6 +1546,154 @@ class PlaylistImporter(
             return match.groupValues[1].lowercase() to match.groupValues[2]
         }
 
+        fun extractYouTubePlaylistId(rawUrl: String): String? {
+            val lower = rawUrl.lowercase()
+            if (!lower.contains("youtube.com") && !lower.contains("youtu.be")) return null
+            val match = Regex("[?&]list=([A-Za-z0-9_-]+)").find(rawUrl) ?: return null
+            return match.groupValues[1].takeIf { it.length >= 8 }
+        }
+
+        fun parseYandexPlaylistJson(jsonText: String, fallbackName: String): ParsedPlaylistPayload? {
+            return runCatching {
+                val root = jsonParser.parseToJsonElement(jsonText).jsonObject
+                val playlist = root["playlist"] as? JsonObject ?: root
+                val title = playlist["title"]?.jsonPrimitive?.contentOrNull?.trim()
+                    ?.takeIf { it.isNotBlank() } ?: fallbackName
+                val coverUri = (playlist["cover"] as? JsonObject)?.get("uri")?.jsonPrimitive?.contentOrNull
+                    ?: playlist["ogImage"]?.jsonPrimitive?.contentOrNull
+                val playlistCover = coverUri?.takeIf { it.isNotBlank() }?.let { uri ->
+                    val normalized = uri.replace("%%", "400x400")
+                    if (normalized.startsWith("http")) normalized else "https://$normalized"
+                }
+                val tracksArr = playlist["tracks"] as? JsonArray ?: return@runCatching null
+                val queries = mutableListOf<ImportedTrackQuery>()
+                for (el in tracksArr) {
+                    if (queries.size >= MAX_IMPORT_TRACKS) break
+                    val obj = el as? JsonObject ?: continue
+                    val trackTitle = obj["title"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    if (trackTitle.isBlank()) continue
+                    val version = obj["version"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    val fullTitle = if (version.isNotBlank() && !trackTitle.contains(version, ignoreCase = true)) {
+                        "$trackTitle ($version)"
+                    } else {
+                        trackTitle
+                    }
+                    val artists = (obj["artists"] as? JsonArray)?.mapNotNull { a ->
+                        (a as? JsonObject)?.get("name")?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+                    }?.joinToString(", ").orEmpty()
+                    val durationMs = obj["durationMs"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 180_000L
+                    val albumObj = (obj["albums"] as? JsonArray)?.firstOrNull() as? JsonObject
+                    val albumTitle = albumObj?.get("title")?.jsonPrimitive?.contentOrNull?.trim()
+                    val trackCoverUri = obj["coverUri"]?.jsonPrimitive?.contentOrNull
+                        ?: albumObj?.get("coverUri")?.jsonPrimitive?.contentOrNull
+                    val trackCover = trackCoverUri?.takeIf { it.isNotBlank() }?.let { uri ->
+                        val normalized = uri.replace("%%", "400x400")
+                        if (normalized.startsWith("http")) normalized else "https://$normalized"
+                    } ?: playlistCover
+                    val isExplicit = obj["contentWarning"]?.jsonPrimitive?.contentOrNull
+                        .equals("explicit", ignoreCase = true)
+                    queries += ImportedTrackQuery(
+                        title = fullTitle,
+                        artist = artists,
+                        durationMs = durationMs.coerceAtLeast(30_000L),
+                        albumTitle = albumTitle,
+                        coverArtUrl = trackCover,
+                        isExplicit = isExplicit,
+                    )
+                }
+                if (queries.isEmpty()) return@runCatching null
+                ParsedPlaylistPayload(
+                    playlistName = title,
+                    sourceLabel = "Яндекс Музыка",
+                    queries = queries,
+                    coverArtUrl = playlistCover,
+                )
+            }.getOrNull()
+        }
+
+        internal fun extractYouTubeInnertubeItems(root: JsonObject): Pair<List<TrackEntity>, String?> {
+            val tracks = mutableListOf<TrackEntity>()
+            var nextContinuation: String? = null
+            val now = System.currentTimeMillis()
+
+            fun readRunsText(obj: JsonObject?): String {
+                if (obj == null) return ""
+                obj["simpleText"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }?.let { return it }
+                val runs = obj["runs"] as? JsonArray ?: return ""
+                return runs.mapNotNull { (it as? JsonObject)?.get("text")?.jsonPrimitive?.contentOrNull }
+                    .joinToString("")
+                    .trim()
+            }
+
+            fun walk(node: kotlinx.serialization.json.JsonElement, depth: Int = 0) {
+                if (depth > 18) return
+                when (node) {
+                    is JsonArray -> node.forEach { walk(it, depth + 1) }
+                    is JsonObject -> {
+                        val videoRenderer = node["playlistVideoRenderer"] as? JsonObject
+                        if (videoRenderer != null) {
+                            val videoId = videoRenderer["videoId"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                            val rawTitle = readRunsText(videoRenderer["title"] as? JsonObject)
+                            if (videoId.isNotBlank() && rawTitle.isNotBlank() &&
+                                !rawTitle.equals("[Deleted video]", ignoreCase = true) &&
+                                !rawTitle.equals("[Private video]", ignoreCase = true)
+                            ) {
+                                val rawAuthor = readRunsText(videoRenderer["shortBylineText"] as? JsonObject)
+                                    .removeSuffix(" - Topic")
+                                    .trim()
+                                val durSec = videoRenderer["lengthSeconds"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 180L
+                                val thumbUrl = ((videoRenderer["thumbnail"] as? JsonObject)?.get("thumbnails") as? JsonArray)
+                                    ?.lastOrNull()?.let { (it as? JsonObject)?.get("url")?.jsonPrimitive?.contentOrNull }
+                                val videoUrl = "https://www.youtube.com/watch?v=$videoId"
+                                tracks += TrackEntity(
+                                    id = "yt_${kotlin.math.abs(videoUrl.hashCode())}",
+                                    title = rawTitle,
+                                    artist = rawAuthor.ifBlank { "YouTube Music" },
+                                    genre = "YouTube Music",
+                                    durationMs = (durSec.coerceAtLeast(30L) * 1000L),
+                                    waveformJson = TrackEntity.encodeWaveform(TrackEntity.defaultWaveform()),
+                                    cachedFilePath = null,
+                                    sourceUri = videoUrl,
+                                    coverArtPath = FullStreamResolver.upgradeArtworkUrl(thumbUrl),
+                                    accentColorHex = 0xFFFF3D5AL,
+                                    secondaryColorHex = 0xFF9F1239L,
+                                    isUserUpload = false,
+                                    isAutoImported = true,
+                                    isCachedOffline = false,
+                                    fileSizeBytes = 0L,
+                                    playCount = 1,
+                                    likeCount = 0,
+                                    isLiked = false,
+                                    description = "YouTube Music",
+                                    createdAt = now,
+                                )
+                            }
+                            return
+                        }
+                        val contRenderer = node["continuationItemRenderer"] as? JsonObject
+                        if (contRenderer != null && nextContinuation == null) {
+                            val token = ((contRenderer["continuationEndpoint"] as? JsonObject)
+                                ?.get("continuationCommand") as? JsonObject)
+                                ?.get("token")?.jsonPrimitive?.contentOrNull?.trim()
+                            if (!token.isNullOrBlank()) {
+                                nextContinuation = token
+                            }
+                            return
+                        }
+                        node.values.forEach { child ->
+                            if (child is JsonObject || child is JsonArray) {
+                                walk(child, depth + 1)
+                            }
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+
+            walk(root)
+            return tracks to nextContinuation
+        }
+
         fun toSpotifyEmbedUrl(rawUrl: String): String? {
             val (kind, id) = parseSpotifyResourceRef(rawUrl) ?: return null
             return "https://open.spotify.com/embed/$kind/$id"
@@ -1138,9 +1776,9 @@ class PlaylistImporter(
                 }
             }
 
-            // Try Base64 <script id="initial-state"> on modern open.spotify.com web pages
+            // Try Base64 <script id="initial-state"> or <script id="initialState"> on modern open.spotify.com pages
             val initialStateMatch = Regex(
-                """<script[^>]*id=["']initial-state["'][^>]*>(.*?)</script>""",
+                """<script[^>]*id=["']initial[-_]?state["'][^>]*>(.*?)</script>""",
                 setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),
             ).find(html)
             if (initialStateMatch != null) {

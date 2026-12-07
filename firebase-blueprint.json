@@ -557,6 +557,38 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "bannedByUid", "bannedAtMs", "updatedAt"]
+    },
+    "AppUpdatePolicy": {
+      "title": "AppUpdatePolicy",
+      "description": "Developer-managed forced update policy specifying minimum required Android versionCode and update link",
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "minVersionCode": { "type": "integer" },
+        "latestVersionName": { "type": "string" },
+        "message": { "type": "string" },
+        "updateUrl": { "type": "string" },
+        "updatedByUid": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["enabled", "minVersionCode", "updatedByUid", "updatedAt"]
+    },
+    "UserForcedUpdate": {
+      "title": "UserForcedUpdate",
+      "description": "Developer-managed per-user forced update record allowing targeted forced updates for specific users",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "minVersionCode": { "type": "integer" },
+        "requireImmediate": { "type": "boolean" },
+        "latestVersionName": { "type": "string" },
+        "message": { "type": "string" },
+        "updateUrl": { "type": "string" },
+        "forcedByUid": { "type": "string" },
+        "forcedAtMs": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "minVersionCode", "requireImmediate", "forcedByUid", "forcedAtMs", "updatedAt"]
     }
   },
   "firestore": {
@@ -607,6 +639,14 @@
     "/banned_users/{userId}": {
       "schema": { "$ref": "#/entities/BanRecord" },
       "description": "Server-enforced ban records created/removed exclusively by verified developer"
+    },
+    "/app_config/{configId}": {
+      "schema": { "$ref": "#/entities/AppUpdatePolicy" },
+      "description": "Global application configuration documents such as update_policy for forced app updates"
+    },
+    "/forced_updates/{userId}": {
+      "schema": { "$ref": "#/entities/UserForcedUpdate" },
+      "description": "Developer-managed per-user forced update records readable only by the targeted user and verified developer"
     }
   }
 }

@@ -29,6 +29,7 @@ import com.example.data.local.WaveFilterConfig
 import com.example.data.remote.ArtistAlbumItem
 import com.example.data.remote.AvatarModerationStatus
 import com.example.data.remote.BugReportStatus
+import com.example.data.remote.CloudAppUpdatePolicy
 import com.example.data.remote.CloudArtistSubscription
 import com.example.data.remote.CloudAvatarModerationRequest
 import com.example.data.remote.CloudBanRecord
@@ -38,6 +39,7 @@ import com.example.data.remote.CloudLibraryRepository
 import com.example.data.remote.CloudPublicProfile
 import com.example.data.remote.CloudSavedTrack
 import com.example.data.remote.CloudStorageStats
+import com.example.data.remote.CloudUserForcedUpdate
 import com.example.data.remote.CloudUserPlaylist
 import com.example.data.remote.CloudUserProfile
 import com.example.data.remote.DEFAULT_CLOUD_QUOTA_BYTES
@@ -50,6 +52,7 @@ import com.example.data.remote.LyricsRepository
 import com.example.data.remote.NetworkConnectivityObserver
 import com.example.data.remote.ResolvedVideoStream
 import com.example.data.remote.SearchArtistProfile
+import com.example.data.remote.SearchPlatform
 import com.example.data.remote.SpotifyCatalogClient
 import com.example.data.remote.artistSubscriptionDocId
 import com.example.data.remote.estimateBugReportBytes
@@ -85,9 +88,11 @@ import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import com.example.data.remote.awaitAppCheckReady
 import java.util.UUID
 
 enum class SoundLapaTab {
@@ -190,6 +195,8 @@ data class CloudSyncUiState(
     val bio: String? = null,
     val avatarBlocked: Boolean = false,
     val banRecord: CloudBanRecord? = null,
+    val appUpdatePolicy: CloudAppUpdatePolicy? = null,
+    val userForcedUpdate: CloudUserForcedUpdate? = null,
     val isGuest: Boolean = false,
     val isVerifiedDeveloper: Boolean = false,
     val isVerifiedModerator: Boolean = false,
@@ -298,9 +305,11 @@ data class DeveloperModeUiState(
     val isManagingUserAction: Boolean = false,
     val isLoadingAvatarRequests: Boolean = false,
     val isClearingLocalCache: Boolean = false,
+    val isSavingUpdatePolicy: Boolean = false,
     val deletingReportIds: Set<String> = emptySet(),
     val updatingReportIds: Set<String> = emptySet(),
     val processingAvatarRequestIds: Set<String> = emptySet(),
+    val togglingForcedUpdateUids: Set<String> = emptySet(),
     val playingUserTrackUid: String? = null,
     val reports: List<BugReportItemUi> = emptyList(),
     val users: List<DeveloperUserOverview> = emptyList(),
@@ -312,6 +321,7 @@ data class DeveloperModeUiState(
     val usersErrorMessage: String? = null,
     val userActionMessage: String? = null,
     val localCacheMessage: String? = null,
+    val updatePolicyMessage: String? = null,
 ) {
     val isUnlocked: Boolean
         get() = accessLevel != AdminAccessLevel.LOCKED
@@ -333,6 +343,7 @@ data class MainUiState(
     val subscribedArtists: List<ArtistSubscriptionEntity> = emptyList(),
     val selectedFilter: String = "Все",
     val searchQuery: String = "",
+    val searchPlatform: SearchPlatform = SearchPlatform.ALL,
     val isSearchActive: Boolean = false,
     val playback: PlaybackUiState = PlaybackUiState(),
     val currentTrack: TrackEntity? = null,
@@ -380,17 +391,18 @@ class SoundLapaViewModel(
 ) : AndroidViewModel(application) {
 
     private val app = application as SoundLapaApplication
-    private val dao = app.dao
+    private val dao by lazy { app.dao }
     private val preferences = app.preferences
-    private val cacheManager = app.audioCacheManager
-    private val audiusRepository = app.audiusRepository
-    private val playlistImporter = app.playlistImporter
-    private val lyricsRepository = LyricsRepository(dao)
+    private val cacheManager by lazy { app.audioCacheManager }
+    private val audiusRepository by lazy { app.audiusRepository }
+    private val playlistImporter by lazy { app.playlistImporter }
+    private val lyricsRepository by lazy { LyricsRepository(dao) }
     val playbackController = app.playbackController
     val playbackPositionMs: StateFlow<Long> = playbackController.positionMs
 
     private val _selectedFilter = MutableStateFlow("Все")
     private val _searchQuery = MutableStateFlow("")
+    private val _searchPlatform = MutableStateFlow(SearchPlatform.ALL)
     private val _isSearchActive = MutableStateFlow(false)
     private val _uploadState = MutableStateFlow(UploadUiState())
     private val _audiusState = MutableStateFlow(AudiusUiState())
@@ -518,11 +530,7 @@ class SoundLapaViewModel(
     private val checkedUpfrontExplicitIds = java.util.Collections.newSetFromMap(
         java.util.concurrent.ConcurrentHashMap<String, Boolean>(),
     )
-    private val _statsBackupState = MutableStateFlow(
-        StatsBackupUiState(
-            lastSavedAtMs = ListeningStatsBackupManager.getLastBackupTimestampMs(app),
-        ),
-    )
+    private val _statsBackupState = MutableStateFlow(StatsBackupUiState())
     val statsBackupState: StateFlow<StatsBackupUiState> = _statsBackupState.asStateFlow()
 
     val availableFilters = listOf(
@@ -556,6 +564,7 @@ class SoundLapaViewModel(
         val filteredTracks: List<TrackEntity>,
         val searchScreenResults: List<TrackEntity>,
         val searchArtistProfiles: List<SearchArtistProfile>,
+        val searchPlatform: SearchPlatform,
         val offlineTracksCount: Int,
         val selectedFilter: String,
     )
@@ -637,9 +646,18 @@ class SoundLapaViewModel(
 
     private val firstRecommendationEmission = java.util.concurrent.atomic.AtomicBoolean(true)
 
+    // Single shared Room tracks stream so startup runs 1 SQLite query instead of 5 parallel table scans.
+    private val allTracksSharedFlow = dao.observeAllTracks()
+        .distinctUntilChanged()
+        .shareIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            replay = 1,
+        )
+
     @OptIn(FlowPreview::class)
     private val recommendationsFlow = combine(
-        dao.observeAllTracks().distinctUntilChanged(),
+        allTracksSharedFlow,
         preferences.settings
             .distinctUntilChangedBy { s ->
                 listOf(
@@ -672,58 +690,34 @@ class SoundLapaViewModel(
                 "${it.title.trim().lowercase().replace('ё', 'е')}|${it.artist.trim().lowercase().replace('ё', 'е')}"
             }
             .take(4)
-        val trendingAll = RecommendationEngine.computeTrendingSimilarTracks(
+        val recentIds = recentTracks.mapTo(HashSet(recentTracks.size)) { it.id }
+        val feeds = RecommendationEngine.computeHomeFeeds(
             allTracks = tracks,
-            listeningHistory = listeningHistory,
-            searchHistory = searchHistory,
-            limit = 30,
-        ).distinctBy {
-            "${it.title.trim().lowercase().replace('ё', 'е')}|${it.artist.trim().lowercase().replace('ё', 'е')}"
-        }
-        val trendingCarousel = trendingAll.take(6)
-        val quickAndTrendIds = (recentTracks.map { it.id } + trendingCarousel.map { it.id }).toHashSet()
-        val recResult = RecommendationEngine.computeRecommendations(
-            allTracks = tracks,
-            listeningHistory = listeningHistory,
-            searchHistory = searchHistory,
-            limit = 36,
-            listeningEvents = listeningEvents,
-            excludeIds = quickAndTrendIds,
-            appLanguage = appLanguage,
-        )
-        val recommendedAll = recResult.tracks
-            .distinctBy {
-                "${it.title.trim().lowercase().replace('ё', 'е')}|${it.artist.trim().lowercase().replace('ё', 'е')}"
-            }
-        val recommendedTop = recommendedAll.take(12)
-        val recAndShownIds = quickAndTrendIds + recommendedTop.map { it.id }
-        val forYouTracks = RecommendationEngine.computeForYouTracks(
-            allTracks = tracks,
+            recentTrackIds = recentIds,
             listeningHistory = listeningHistory,
             listeningEvents = listeningEvents,
             searchHistory = searchHistory,
-            excludeIds = recAndShownIds,
-            limit = tracks.size.coerceAtLeast(24),
             appLanguage = appLanguage,
         )
         RecommendationSnapshot(
             quickPickRows = recentTracks.chunked(2),
-            trendingCarousel = trendingCarousel,
-            trendingAllTracks = trendingAll,
-            recommendedTracks = recommendedTop,
-            recommendedAllTracks = recommendedAll,
-            recommendationSeedArtists = recResult.topSeedArtists,
-            homeRecTracks = forYouTracks,
+            trendingCarousel = feeds.trendingCarousel,
+            trendingAllTracks = feeds.trendingAll,
+            recommendedTracks = feeds.recommendedTop,
+            recommendedAllTracks = feeds.recommendedAll,
+            recommendationSeedArtists = feeds.topSeedArtists,
+            homeRecTracks = feeds.forYouTracks,
         )
     }.flowOn(Dispatchers.Default)
 
     private val tracksAndFiltersFlow = combine(
-        dao.observeAllTracks(),
+        allTracksSharedFlow,
         _selectedFilter,
         _searchQuery,
         _isSearchActive,
         _audiusState,
         recommendationsFlow,
+        _searchPlatform,
     ) { values ->
         @Suppress("UNCHECKED_CAST")
         val tracks = values[0] as List<TrackEntity>
@@ -732,6 +726,7 @@ class SoundLapaViewModel(
         val searchActive = values[3] as Boolean
         val audius = values[4] as AudiusUiState
         val recs = values[5] as RecommendationSnapshot
+        val searchPlatform = values[6] as SearchPlatform
 
         val trimmedQuery = query.trim().lowercase()
         val homeQuery = if (searchActive) trimmedQuery else ""
@@ -759,24 +754,49 @@ class SoundLapaViewModel(
             localFiltered
         }
 
-        // Instant local + progressive remote matches for the dedicated Search tab
+        // Instant local + progressive remote matches scoped to the selected SearchPlatform
         val searchScreenMatches = if (trimmedQuery.isEmpty()) {
             emptyList()
         } else {
-            val localMatches = tracks.filter { track ->
-                track.title.lowercase().contains(trimmedQuery) ||
-                    track.artist.lowercase().contains(trimmedQuery) ||
-                    track.genre.lowercase().contains(trimmedQuery)
+            when (searchPlatform) {
+                SearchPlatform.ALL -> {
+                    val localMatches = tracks.filter { track ->
+                        track.title.lowercase().contains(trimmedQuery) ||
+                            track.artist.lowercase().contains(trimmedQuery) ||
+                            track.genre.lowercase().contains(trimmedQuery)
+                    }
+                    val localIds = localMatches.mapTo(HashSet()) { it.id }
+                    localMatches + resolvedSearchResults.filter { it.id !in localIds }
+                }
+                SearchPlatform.LOCAL -> {
+                    tracks.filter { track ->
+                        track.title.lowercase().contains(trimmedQuery) ||
+                            track.artist.lowercase().contains(trimmedQuery) ||
+                            track.genre.lowercase().contains(trimmedQuery)
+                    }
+                }
+                else -> resolvedSearchResults
             }
-            val localIds = localMatches.mapTo(HashSet()) { it.id }
-            localMatches + resolvedSearchResults.filter { it.id !in localIds }
         }
 
         val artistMatches = if (trimmedQuery.length >= 2) {
+            val artistSeedTracks = when (searchPlatform) {
+                SearchPlatform.ALL -> tracks + resolvedSearchResults
+                SearchPlatform.LOCAL -> tracks
+                else -> resolvedSearchResults
+            }
+            val fallbackSourceLabel = when (searchPlatform) {
+                SearchPlatform.YOUTUBE_MUSIC -> "YouTube Music"
+                SearchPlatform.SOUNDCLOUD -> "SoundCloud"
+                SearchPlatform.DEEZER -> "Deezer"
+                SearchPlatform.AUDIUS -> "Audius"
+                else -> "SoundLap"
+            }
             buildSearchArtistMatches(
                 rawQuery = trimmedQuery,
-                remoteProfiles = audius.searchArtistProfiles,
-                allTracks = tracks + resolvedSearchResults,
+                remoteProfiles = if (searchPlatform == SearchPlatform.LOCAL) emptyList() else audius.searchArtistProfiles,
+                allTracks = artistSeedTracks,
+                fallbackSourceLabel = fallbackSourceLabel,
             )
         } else {
             emptyList()
@@ -803,10 +823,15 @@ class SoundLapaViewModel(
             filteredTracks = finalHomeTracks,
             searchScreenResults = searchScreenMatches,
             searchArtistProfiles = artistMatches,
+            searchPlatform = searchPlatform,
             offlineTracksCount = offlineCount,
             selectedFilter = filter,
         )
-    }.flowOn(Dispatchers.Default)
+    }.flowOn(Dispatchers.Default).shareIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        replay = 1,
+    )
 
     val homeUiState: StateFlow<HomeUiState> = combine(
         tracksAndFiltersFlow,
@@ -857,7 +882,7 @@ class SoundLapaViewModel(
     private val orderedPlaylistsFlow = combine(
         dao.observeAllPlaylists(),
         dao.observeOrderedPlaylistRefs(),
-        dao.observeAllTracks(),
+        allTracksSharedFlow,
     ) { playlists, refs, allTracks ->
         val tracksById = allTracks.associateBy { it.id }
         val refsByPlaylist = refs.groupBy { it.playlistId }
@@ -935,6 +960,7 @@ class SoundLapaViewModel(
             subscribedArtists = subscribedArtists,
             selectedFilter = snapshot.selectedFilter,
             searchQuery = _searchQuery.value,
+            searchPlatform = snapshot.searchPlatform,
             isSearchActive = _isSearchActive.value,
             playback = playback,
             currentTrack = currentTrack,
@@ -962,7 +988,7 @@ class SoundLapaViewModel(
     )
 
     val waveUiState: StateFlow<WaveUiState> = combine(
-        dao.observeAllTracks(),
+        allTracksSharedFlow,
         preferences.settings
             .map { Triple(it.waveFilterConfig, it.listeningHistory, it.appLanguage) }
             .distinctUntilChanged(),
@@ -1026,23 +1052,51 @@ class SoundLapaViewModel(
 
     init {
         val bootSettings = preferences.currentSettings()
-        FullStreamResolver.isDataSaverEnabled = bootSettings.dataSaverEnabled
-        FullStreamResolver.isBatterySaverEnabled = bootSettings.batterySaverEnabled
         SoundLapaPlaybackService.setAudioFocusMode(bootSettings.audioFocusMode)
-        networkObserver.start()
         playbackController.onOfflinePlaybackBlocked = { blockedTitle ->
             _offlineDialogTrackTitle.value = blockedTitle
             _showOfflineDialog.value = true
         }
-        playbackController.connect()
+        viewModelScope.launch(Dispatchers.IO) {
+            networkObserver.start()
+        }
+        // If playback service is already active (warm reopen while playing), bind immediately;
+        // on cold start defer MediaSessionService/ExoPlayer spin-up until after first Home frame renders.
+        if (SoundLapaPlaybackService.isServiceRunning()) {
+            playbackController.connect()
+        } else {
+            viewModelScope.launch {
+                _isStartupUiUnlocked.first { it }
+                delay(220L)
+                playbackController.connect()
+            }
+        }
         // Event-driven presence & now-playing updates strictly on track open or play/pause changes
         if (!isGuestMode && cloudRepository != null && !cloudUserId.isNullOrBlank()) {
             viewModelScope.launch {
+                _isStartupUiUnlocked.first { it }
+                awaitAppCheckReady()
                 cloudRepository.observeOwnBanStatus(cloudUserId).collect { record ->
                     _cloudSyncState.update { it.copy(banRecord = record) }
                 }
             }
             viewModelScope.launch {
+                _isStartupUiUnlocked.first { it }
+                awaitAppCheckReady()
+                cloudRepository.observeAppUpdatePolicy().collect { policy ->
+                    _cloudSyncState.update { it.copy(appUpdatePolicy = policy) }
+                }
+            }
+            viewModelScope.launch {
+                _isStartupUiUnlocked.first { it }
+                awaitAppCheckReady()
+                cloudRepository.observeOwnForcedUpdate(cloudUserId).collect { forced ->
+                    _cloudSyncState.update { it.copy(userForcedUpdate = forced) }
+                }
+            }
+            viewModelScope.launch {
+                _isStartupUiUnlocked.first { it }
+                awaitAppCheckReady()
                 cloudRepository.observeOwnAvatarModerationRequest(cloudUserId).collect { req ->
                     _cloudSyncState.update { it.copy(ownAvatarRequest = req) }
                     if (req != null &&
@@ -1066,8 +1120,13 @@ class SoundLapaViewModel(
                 }
             }
             if (initialCloudState.canOpenAdminPanel) {
-                AdminNotificationHelper.scheduleBackgroundPolling(app)
                 viewModelScope.launch {
+                    _isStartupUiUnlocked.first { it }
+                    AdminNotificationHelper.scheduleBackgroundPolling(app)
+                }
+                viewModelScope.launch {
+                    _isStartupUiUnlocked.first { it }
+                    awaitAppCheckReady()
                     var initializedAvatarWatcher = false
                     cloudRepository.observePendingAvatarModerationRequests().collect { list ->
                         _developerModeState.update { it.copy(avatarRequests = list) }
@@ -1096,6 +1155,8 @@ class SoundLapaViewModel(
                 }
                 if (initialCloudState.isVerifiedDeveloper) {
                     viewModelScope.launch {
+                        _isStartupUiUnlocked.first { it }
+                        awaitAppCheckReady()
                         var initializedReportWatcher = false
                         cloudRepository.observeDeveloperBugReports().collect { cloudReports ->
                             if (_developerModeState.value.isUnlocked) {
@@ -1126,7 +1187,10 @@ class SoundLapaViewModel(
                     }
                 }
             } else {
-                AdminNotificationHelper.cancelBackgroundPolling(app)
+                viewModelScope.launch {
+                    _isStartupUiUnlocked.first { it }
+                    AdminNotificationHelper.cancelBackgroundPolling(app)
+                }
             }
             viewModelScope.launch {
                 var initialPresenceSkipped = false
@@ -1188,8 +1252,7 @@ class SoundLapaViewModel(
             }
         }
         viewModelScope.launch {
-            dao.observeAllTracks()
-                .distinctUntilChanged()
+            allTracksSharedFlow
                 .collect { tracks ->
                     playbackController.updateAvailableTracks(tracks)
                     if (!_isLocalLibraryHydrated.value) {
@@ -1197,11 +1260,14 @@ class SoundLapaViewModel(
                     }
                     val uncheckedTracks = tracks.filter { checkedLocalExplicitIds.add(it.id) }
                     if (uncheckedTracks.isNotEmpty()) {
-                        val detectedExplicit = kotlinx.coroutines.withContext(Dispatchers.Default) {
-                            uncheckedTracks.filter { ExplicitContentDetector.isExplicit(it, emptySet()) }.map { it.id }
-                        }
-                        if (detectedExplicit.isNotEmpty()) {
-                            preferences.markTracksExplicit(detectedExplicit)
+                        viewModelScope.launch {
+                            _isStartupUiUnlocked.first { it }
+                            val detectedExplicit = kotlinx.coroutines.withContext(Dispatchers.Default) {
+                                uncheckedTracks.filter { ExplicitContentDetector.isExplicit(it, emptySet()) }.map { it.id }
+                            }
+                            if (detectedExplicit.isNotEmpty()) {
+                                preferences.markTracksExplicit(detectedExplicit)
+                            }
                         }
                     }
                     if (!preferences.currentSettings().dataSaverEnabled && networkObserver.refresh()) {
@@ -1234,6 +1300,8 @@ class SoundLapaViewModel(
         }
         // Auto-save listening stats to Downloads/SoundLap/soundlap_stats_backup.json so stats survive uninstall
         viewModelScope.launch {
+            _isStartupUiUnlocked.first { it }
+            delay(800L)
             var initializedStatsBackup = false
             preferences.settings
                 .map { s ->
@@ -1254,6 +1322,8 @@ class SoundLapaViewModel(
         // Automatically sync search history & listening activity (duration + plays) deltas to cloud
         if (!isGuestMode && cloudRepository != null && !cloudUserId.isNullOrBlank()) {
             viewModelScope.launch {
+                _isStartupUiUnlocked.first { it }
+                delay(900L)
                 var initializedActivity = false
                 preferences.settings
                     .map { s ->
@@ -1276,7 +1346,7 @@ class SoundLapaViewModel(
         viewModelScope.launch {
             var initializedCounts = false
             combine(
-                dao.observeAllTracks(),
+                allTracksSharedFlow,
                 dao.observeAllPlaylists(),
                 dao.observeOrderedPlaylistRefs(),
             ) { allTracks, playlists, refs ->
@@ -1307,6 +1377,8 @@ class SoundLapaViewModel(
         }
         // Automatically enrich online recommendations when user plays new artists (unless Data Saver is on)
         viewModelScope.launch {
+            _isStartupUiUnlocked.first { it }
+            delay(650L)
             preferences.settings
                 .map { it.listeningHistory.take(3).joinToString("|") { e -> e.artist } to it.dataSaverEnabled }
                 .distinctUntilChanged()
@@ -1334,9 +1406,21 @@ class SoundLapaViewModel(
                 }
             }
         }
-        refreshCacheSize()
+        viewModelScope.launch {
+            _isStartupUiUnlocked.first { it }
+            delay(500L)
+            val savedAtMs = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                ListeningStatsBackupManager.getLastBackupTimestampMs(app)
+            }
+            if (savedAtMs > 0L) {
+                _statsBackupState.update { it.copy(lastSavedAtMs = savedAtMs) }
+            }
+            refreshCacheSize()
+        }
         if (!isGuestMode && cloudRepository != null && !cloudUserId.isNullOrBlank()) {
             viewModelScope.launch {
+                _isStartupUiUnlocked.first { it }
+                awaitAppCheckReady()
                 val previousUid = preferences.currentSettings().lastCloudUserId
                 val wasGuest = preferences.currentSettings().isGuestMode || previousUid.isNullOrBlank()
                 val isAccountSwitch = !previousUid.isNullOrBlank() && previousUid != cloudUserId
@@ -1369,24 +1453,13 @@ class SoundLapaViewModel(
                         }
                         _isProfileHydrated.value = true
                         viewModelScope.launch {
-                            _isStartupUiUnlocked.first { it }
                             syncArtistSubscriptionsWithCloud(cloudRepository)
                         }
                         viewModelScope.launch {
-                            _isStartupUiUnlocked.first { it }
                             loadFriends()
                         }
                         viewModelScope.launch {
-                            _isStartupUiUnlocked.first { it }
                             flushPendingBugReportsToCloud()
-                        }
-                        val (savedCount, playlistsCount) = kotlinx.coroutines.withContext(Dispatchers.IO) {
-                            val allTracks = dao.getAllTracksOnce()
-                            val playlists = dao.getAllPlaylistsOnce()
-                            val refs = dao.getAllPlaylistRefsOnce()
-                            val referencedIds = refs.mapTo(HashSet()) { it.trackId }
-                            val count = allTracks.count { it.isLiked || it.isUserUpload || it.id in referencedIds }
-                            count to playlists.size
                         }
                         _cloudSyncState.update {
                             it.copy(
@@ -1395,8 +1468,6 @@ class SoundLapaViewModel(
                                     isVerifiedDeveloperAccount(cloudUserId, it.email),
                                 isVerifiedModerator = cloudRepository.isCurrentUserVerifiedModerator() ||
                                     isVerifiedModeratorUid(cloudUserId),
-                                syncedTracksCount = savedCount,
-                                syncedPlaylistsCount = playlistsCount,
                             )
                         }
                     }
@@ -1410,31 +1481,36 @@ class SoundLapaViewModel(
                 dao.getTrackCount() to preferences.currentSettings().lastTrendingRefreshMs
             }
             val twelveHoursMs = 12L * 3600_000L
-            val hasFreshRichCache = existingCount >= 18 &&
-                (System.currentTimeMillis() - lastRefreshMs < twelveHoursMs)
-            if (hasFreshRichCache) {
-                // Wait briefly for tracksAndFiltersFlow to emit populated Home sections before unlocking startup
-                kotlinx.coroutines.withTimeoutOrNull(1800L) {
-                    homeUiState.first { home ->
-                        home.quickPickRows.isNotEmpty() &&
-                            home.recommendedTracks.isNotEmpty() &&
-                            home.trendingCarousel.isNotEmpty()
+            val needsRemoteRefresh = existingCount < 18 ||
+                (System.currentTimeMillis() - lastRefreshMs >= twelveHoursMs)
+
+            if (existingCount > 0) {
+                // Local Room DB already has tracks to render Home immediately — never block startup on network!
+                _isInitialFeedSettled.value = true
+                if (needsRemoteRefresh) {
+                    _isStartupUiUnlocked.first { it }
+                    delay(450L)
+                    if (networkObserver.refresh()) {
+                        runCatching { fetchTrendingTracksBlocking() }
                     }
                 }
-                _isInitialFeedSettled.value = true
                 return@launch
             }
+
             if (!networkObserver.refresh()) {
                 _isInitialFeedSettled.value = true
                 return@launch
             }
-            // Online with empty, sparse, or stale cache: fetch trending immediately with zero artificial delay
-            // so startup waits for real populated Quick Picks + Recommendations + Trending sections.
-            try {
-                fetchTrendingTracksBlocking()
-            } finally {
-                _isInitialFeedSettled.value = true
+
+            // Brand-new install with empty DB: fetch trending immediately, but cap startup blocking
+            // so slow connections never stall app launch.
+            val fetchJob = viewModelScope.launch {
+                runCatching { fetchTrendingTracksBlocking() }
             }
+            kotlinx.coroutines.withTimeoutOrNull(1_300L) {
+                fetchJob.join()
+            }
+            _isInitialFeedSettled.value = true
         }
     }
 
@@ -1458,11 +1534,29 @@ class SoundLapaViewModel(
         }
     }
 
+    fun selectSearchPlatform(platform: SearchPlatform) {
+        if (_searchPlatform.value == platform) return
+        _searchPlatform.value = platform
+        searchJob?.cancel()
+        _audiusState.update {
+            it.copy(
+                isSearching = false,
+                searchResults = emptyList(),
+                searchArtistProfiles = emptyList(),
+            )
+        }
+        val current = _searchQuery.value
+        if (current.trim().length >= 2) {
+            updateSearchQuery(current, immediate = true)
+        }
+    }
+
     fun updateSearchQuery(query: String, immediate: Boolean = false) {
         _searchQuery.value = query
         searchJob?.cancel()
         val trimmed = query.trim()
-        if (trimmed.length < 2) {
+        val activePlatform = _searchPlatform.value
+        if (trimmed.length < 2 || activePlatform == SearchPlatform.LOCAL) {
             _audiusState.update {
                 it.copy(
                     isSearching = false,
@@ -1488,19 +1582,27 @@ class SoundLapaViewModel(
                 delay(150L)
             }
             val artistSearchJob = launch {
-                val profiles = runCatching { audiusRepository.searchArtistProfiles(trimmed, limit = 5) }
-                    .getOrDefault(emptyList())
-                if (_searchQuery.value.trim() == trimmed) {
+                val profiles = runCatching {
+                    audiusRepository.searchArtistProfiles(
+                        query = trimmed,
+                        limit = 5,
+                        platform = activePlatform,
+                    )
+                }.getOrDefault(emptyList())
+                if (_searchQuery.value.trim() == trimmed && _searchPlatform.value == activePlatform) {
                     _audiusState.update { it.copy(searchArtistProfiles = profiles) }
                 }
             }
-            val result = audiusRepository.searchTracksProgressive(trimmed) { partial ->
-                if (_searchQuery.value.trim() == trimmed) {
+            val result = audiusRepository.searchTracksProgressive(
+                query = trimmed,
+                platform = activePlatform,
+            ) { partial ->
+                if (_searchQuery.value.trim() == trimmed && _searchPlatform.value == activePlatform) {
                     _audiusState.update { it.copy(searchResults = partial) }
                 }
             }
             artistSearchJob.join()
-            if (_searchQuery.value.trim() == trimmed) {
+            if (_searchQuery.value.trim() == trimmed && _searchPlatform.value == activePlatform) {
                 _audiusState.update {
                     it.copy(
                         isSearching = false,
@@ -1515,6 +1617,7 @@ class SoundLapaViewModel(
         rawQuery: String,
         remoteProfiles: List<SearchArtistProfile>,
         allTracks: List<TrackEntity>,
+        fallbackSourceLabel: String = "SoundLap",
     ): List<SearchArtistProfile> {
         val trimmed = rawQuery.trim()
         if (trimmed.length < 2) return emptyList()
@@ -1529,7 +1632,7 @@ class SoundLapaViewModel(
             }
         }
 
-        // Supplement with local track artists that match the query
+        // Supplement with track artists from the active search scope
         allTracks.forEach { track ->
             val primaryArtist = track.artist
                 .split(SEARCH_ARTIST_SPLIT_REGEX)
@@ -1549,7 +1652,7 @@ class SoundLapaViewModel(
                         id = "local_art_$key",
                         name = primaryArtist,
                         avatarUrl = track.coverArtPath,
-                        sourceLabel = "SoundLap",
+                        sourceLabel = fallbackSourceLabel,
                         followersCount = track.playCount,
                         seedTrack = track,
                     )
@@ -2173,6 +2276,209 @@ class SoundLapaViewModel(
             refreshDeveloperReports()
             refreshCloudStorageUsage()
             refreshLocalCacheStats()
+            refreshAppUpdatePolicy()
+        }
+    }
+
+    fun refreshAppUpdatePolicy() {
+        val repo = cloudRepository ?: return
+        if (isGuestMode || cloudUserId.isNullOrBlank()) return
+        viewModelScope.launch {
+            repo.fetchAppUpdatePolicy().onSuccess { policy ->
+                _cloudSyncState.update { it.copy(appUpdatePolicy = policy) }
+            }
+        }
+    }
+
+    fun saveAppUpdatePolicy(
+        enabled: Boolean,
+        minVersionCode: Int,
+        latestVersionName: String?,
+        message: String?,
+        updateUrl: String?,
+    ) {
+        val repo = cloudRepository ?: return
+        if (!_cloudSyncState.value.isVerifiedDeveloper || !_developerModeState.value.isDeveloperUnlocked) return
+        if (_developerModeState.value.isSavingUpdatePolicy) return
+        val strings = com.example.ui.i18n.stringsForLanguage(preferences.currentSettings().appLanguage).forceUpdate
+        if (minVersionCode !in 1..1_000_000) {
+            _developerModeState.update { it.copy(updatePolicyMessage = strings.devInvalidVersionCodeError) }
+            return
+        }
+        val trimmedUrl = updateUrl?.trim()?.takeIf { it.isNotEmpty() }
+        if (trimmedUrl != null && (trimmedUrl.length < 10 || !trimmedUrl.startsWith("https://"))) {
+            _developerModeState.update { it.copy(updatePolicyMessage = strings.devInvalidUrlError) }
+            return
+        }
+        viewModelScope.launch {
+            _developerModeState.update {
+                it.copy(
+                    isSavingUpdatePolicy = true,
+                    updatePolicyMessage = null,
+                )
+            }
+            val result = repo.saveAppUpdatePolicy(
+                enabled = enabled,
+                minVersionCode = minVersionCode,
+                latestVersionName = latestVersionName,
+                message = message,
+                updateUrl = trimmedUrl,
+            )
+            result.fold(
+                onSuccess = { savedPolicy ->
+                    _cloudSyncState.update { it.copy(appUpdatePolicy = savedPolicy) }
+                    _developerModeState.update {
+                        it.copy(
+                            isSavingUpdatePolicy = false,
+                            updatePolicyMessage = strings.devSavedNotice,
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _developerModeState.update {
+                        it.copy(
+                            isSavingUpdatePolicy = false,
+                            updatePolicyMessage = err.localizedMessage ?: "Error",
+                        )
+                    }
+                },
+            )
+        }
+    }
+
+    fun clearUpdatePolicyMessage() {
+        _developerModeState.update { it.copy(updatePolicyMessage = null) }
+    }
+
+    fun forceUpdateDeveloperUser(
+        targetUid: String,
+        minVersionCode: Int,
+        requireImmediate: Boolean,
+        latestVersionName: String?,
+        message: String?,
+        updateUrl: String?,
+    ) {
+        val repo = cloudRepository ?: return
+        if (!_cloudSyncState.value.isVerifiedDeveloper || !_developerModeState.value.isDeveloperUnlocked) return
+        if (isGuestMode || cloudUserId.isNullOrBlank()) return
+        if (targetUid == cloudUserId) return
+        if (targetUid in _developerModeState.value.togglingForcedUpdateUids) return
+        val strings = com.example.ui.i18n.stringsForLanguage(preferences.currentSettings().appLanguage).forceUpdate
+        val resolvedMinCode = minVersionCode.takeIf { it in 1..1_000_000 } ?: (BuildConfig.VERSION_CODE + 1)
+        val trimmedUrl = updateUrl?.trim()?.takeIf { it.isNotEmpty() }
+        if (trimmedUrl != null && (trimmedUrl.length < 10 || !trimmedUrl.startsWith("https://"))) {
+            _developerModeState.update {
+                it.copy(
+                    updatePolicyMessage = strings.devInvalidUrlError,
+                    userActionMessage = strings.devInvalidUrlError,
+                )
+            }
+            return
+        }
+        viewModelScope.launch {
+            _developerModeState.update {
+                it.copy(
+                    togglingForcedUpdateUids = it.togglingForcedUpdateUids + targetUid,
+                    updatePolicyMessage = null,
+                    userActionMessage = null,
+                )
+            }
+            val result = repo.forceUpdateUser(
+                targetUid = targetUid,
+                minVersionCode = resolvedMinCode,
+                requireImmediate = requireImmediate,
+                latestVersionName = latestVersionName,
+                message = message,
+                updateUrl = trimmedUrl,
+            )
+            _developerModeState.update { state ->
+                result.fold(
+                    onSuccess = { record ->
+                        val targetName = state.selectedUserDetails?.overview?.takeIf { it.userId == targetUid }?.displayName
+                            ?: state.users.find { it.userId == targetUid }?.displayName
+                            ?: targetUid
+                        val notice = strings.devUserForceSuccess(targetName)
+                        val updatedSelected = state.selectedUserDetails?.let { details ->
+                            if (details.overview.userId == targetUid) {
+                                details.copy(overview = details.overview.copy(forcedUpdateRecord = record))
+                            } else {
+                                details
+                            }
+                        }
+                        val updatedUsers = state.users.map { u ->
+                            if (u.userId == targetUid) u.copy(forcedUpdateRecord = record) else u
+                        }
+                        state.copy(
+                            togglingForcedUpdateUids = state.togglingForcedUpdateUids - targetUid,
+                            selectedUserDetails = updatedSelected,
+                            users = updatedUsers,
+                            userActionMessage = notice,
+                            updatePolicyMessage = notice,
+                        )
+                    },
+                    onFailure = { err ->
+                        val errMsg = err.localizedMessage ?: "Error"
+                        state.copy(
+                            togglingForcedUpdateUids = state.togglingForcedUpdateUids - targetUid,
+                            userActionMessage = errMsg,
+                            updatePolicyMessage = errMsg,
+                        )
+                    },
+                )
+            }
+        }
+    }
+
+    fun clearForcedUpdateDeveloperUser(targetUid: String) {
+        val repo = cloudRepository ?: return
+        if (!_cloudSyncState.value.isVerifiedDeveloper || !_developerModeState.value.isDeveloperUnlocked) return
+        if (isGuestMode || cloudUserId.isNullOrBlank()) return
+        if (targetUid in _developerModeState.value.togglingForcedUpdateUids) return
+        val strings = com.example.ui.i18n.stringsForLanguage(preferences.currentSettings().appLanguage).forceUpdate
+        viewModelScope.launch {
+            _developerModeState.update {
+                it.copy(
+                    togglingForcedUpdateUids = it.togglingForcedUpdateUids + targetUid,
+                    updatePolicyMessage = null,
+                    userActionMessage = null,
+                )
+            }
+            val result = repo.clearForcedUpdateUser(targetUid = targetUid)
+            _developerModeState.update { state ->
+                result.fold(
+                    onSuccess = {
+                        val targetName = state.selectedUserDetails?.overview?.takeIf { it.userId == targetUid }?.displayName
+                            ?: state.users.find { it.userId == targetUid }?.displayName
+                            ?: targetUid
+                        val notice = strings.devUserClearSuccess(targetName)
+                        val updatedSelected = state.selectedUserDetails?.let { details ->
+                            if (details.overview.userId == targetUid) {
+                                details.copy(overview = details.overview.copy(forcedUpdateRecord = null))
+                            } else {
+                                details
+                            }
+                        }
+                        val updatedUsers = state.users.map { u ->
+                            if (u.userId == targetUid) u.copy(forcedUpdateRecord = null) else u
+                        }
+                        state.copy(
+                            togglingForcedUpdateUids = state.togglingForcedUpdateUids - targetUid,
+                            selectedUserDetails = updatedSelected,
+                            users = updatedUsers,
+                            userActionMessage = notice,
+                            updatePolicyMessage = notice,
+                        )
+                    },
+                    onFailure = { err ->
+                        val errMsg = err.localizedMessage ?: "Error"
+                        state.copy(
+                            togglingForcedUpdateUids = state.togglingForcedUpdateUids - targetUid,
+                            userActionMessage = errMsg,
+                            updatePolicyMessage = errMsg,
+                        )
+                    },
+                )
+            }
         }
     }
 
@@ -4517,12 +4823,15 @@ class SoundLapaViewModel(
             _importStatusMessage.value = null
             val result = playlistImporter.importFromInput(input, playlistName)
             result.onSuccess { summary ->
-                pushImportedPlaylistToCloud(summary.playlistId)
+                app.appScope.launch(Dispatchers.IO) {
+                    runCatching { pushImportedPlaylistToCloud(summary.playlistId) }
+                }
             }
             _isImportingPlaylist.value = false
             _importStatusMessage.value = result.fold(
                 onSuccess = { summary ->
-                    "✓ «${summary.playlistName}» (${summary.sourceLabel}): ${summary.importedCount} из ${summary.totalFound}"
+                    val base = "✓ «${summary.playlistName}» (${summary.sourceLabel}): ${summary.importedCount} из ${summary.totalFound}"
+                    if (!summary.warningNote.isNullOrBlank()) "$base\n${summary.warningNote}" else base
                 },
                 onFailure = { err ->
                     err.message ?: "Не удалось импортировать плейлист"
@@ -4539,12 +4848,15 @@ class SoundLapaViewModel(
             _importStatusMessage.value = null
             val result = playlistImporter.importFromFileUri(uri, playlistName)
             result.onSuccess { summary ->
-                pushImportedPlaylistToCloud(summary.playlistId)
+                app.appScope.launch(Dispatchers.IO) {
+                    runCatching { pushImportedPlaylistToCloud(summary.playlistId) }
+                }
             }
             _isImportingPlaylist.value = false
             _importStatusMessage.value = result.fold(
                 onSuccess = { summary ->
-                    "✓ «${summary.playlistName}» (${summary.sourceLabel}): ${summary.importedCount} из ${summary.totalFound}"
+                    val base = "✓ «${summary.playlistName}» (${summary.sourceLabel}): ${summary.importedCount} из ${summary.totalFound}"
+                    if (!summary.warningNote.isNullOrBlank()) "$base\n${summary.warningNote}" else base
                 },
                 onFailure = { err ->
                     err.message ?: "Не удалось прочитать файл плейлиста"

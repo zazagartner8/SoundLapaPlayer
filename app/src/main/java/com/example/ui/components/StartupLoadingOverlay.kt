@@ -73,7 +73,7 @@ data class StartupProgressState(
  * to proceed to the final startup render barrier (capped at [MAX_STARTUP_WAIT_MS]).
  */
 object StartupReadinessEvaluator {
-    const val MAX_STARTUP_WAIT_MS: Long = 10_000L
+    const val MAX_STARTUP_WAIT_MS: Long = 1_800L
 
     fun isHomeSectionsReady(
         quickPicksCount: Int,
@@ -96,11 +96,11 @@ object StartupReadinessEvaluator {
             return filteredCount > 0 || (isInitialFeedSettled && !isRefreshingTrending)
         }
 
-        val hasAllPrimaryBlocks = quickPicksCount > 0 &&
-            recommendedCount > 0 &&
-            trendingCount > 0
-
-        if (hasAllPrimaryBlocks) return true
+        // Fast-unlock as soon as any primary Home section is populated instead of stalling
+        // for Quick Picks (which are empty for fresh users) or slow remote refreshes.
+        if (hasAnyContent && (isInitialFeedSettled || recommendedCount > 0 || trendingCount > 0 || filteredCount > 0)) {
+            return true
+        }
 
         if (!isOnline) {
             return isInitialFeedSettled && (hasAnyContent || !isRefreshingTrending)
@@ -142,18 +142,18 @@ fun StartupLoadingOverlay(
     )
 
     val animatedProgress by animateFloatAsState(
-        targetValue = state.progress.coerceIn(0.04f, 1f),
+        targetValue = state.progress.coerceIn(0.08f, 1f),
         animationSpec = if (state.stage == StartupBootStage.READY) {
-            tween(durationMillis = 240)
+            tween(durationMillis = 120)
         } else {
-            SoundLapMotion.spatialDefault()
+            tween(durationMillis = 160)
         },
         label = "m3_startup_ring_progress",
     )
     val displayPercent = (animatedProgress * 100f).roundToInt().coerceIn(0, 100)
 
     LaunchedEffect(state.stage, animatedProgress) {
-        if (state.stage == StartupBootStage.READY && animatedProgress >= 0.992f) {
+        if (state.stage == StartupBootStage.READY && animatedProgress >= 0.96f) {
             onReachedFullProgress()
         }
     }

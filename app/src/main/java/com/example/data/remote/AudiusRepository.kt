@@ -21,6 +21,12 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -132,21 +138,25 @@ class AudiusRepository(
     @Volatile
     private var preferredBaseUrl: String = baseUrls.first()
 
-    private val connectionPool = ConnectionPool(8, 5, TimeUnit.MINUTES)
+    private val connectionPool by lazy { ConnectionPool(8, 5, TimeUnit.MINUTES) }
 
-    private val client = OkHttpClient.Builder()
-        .connectionPool(connectionPool)
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .followSslRedirects(true)
-        .build()
+    private val client by lazy {
+        OkHttpClient.Builder()
+            .connectionPool(connectionPool)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
 
-    private val searchClient = client.newBuilder()
-        .connectTimeout(3500, TimeUnit.MILLISECONDS)
-        .readTimeout(4000, TimeUnit.MILLISECONDS)
-        .callTimeout(5000, TimeUnit.MILLISECONDS)
-        .build()
+    private val searchClient by lazy {
+        client.newBuilder()
+            .connectTimeout(3500, TimeUnit.MILLISECONDS)
+            .readTimeout(4000, TimeUnit.MILLISECONDS)
+            .callTimeout(5000, TimeUnit.MILLISECONDS)
+            .build()
+    }
 
     private val searchCache = ConcurrentHashMap<String, Pair<Long, List<TrackEntity>>>()
     private val artistCatalogCache = ConcurrentHashMap<String, Pair<Long, ArtistCatalogResult>>()
@@ -328,17 +338,30 @@ class AudiusRepository(
         }
     }
 
-    suspend fun searchTracks(query: String, limit: Int = 28): Result<List<TrackEntity>> =
-        searchTracksProgressive(query = query, limit = limit, onPartialResults = {})
+    suspend fun searchTracks(
+        query: String,
+        limit: Int = 28,
+        platform: SearchPlatform = SearchPlatform.ALL,
+    ): Result<List<TrackEntity>> =
+        searchTracksProgressive(
+            query = query,
+            limit = limit,
+            platform = platform,
+            onPartialResults = {},
+        )
 
     suspend fun searchTracksProgressive(
         query: String,
         limit: Int = 28,
+        platform: SearchPlatform = SearchPlatform.ALL,
         onPartialResults: suspend (List<TrackEntity>) -> Unit,
     ): Result<List<TrackEntity>> = withContext(Dispatchers.IO) {
         runCatching {
+            if (platform == SearchPlatform.LOCAL) {
+                return@runCatching emptyList()
+            }
             val trimmed = query.trim()
-            val cacheKey = trimmed.lowercase()
+            val cacheKey = "${platform.id}|${trimmed.lowercase()}"
             val now = System.currentTimeMillis()
             searchCache[cacheKey]?.let { (ts, cached) ->
                 if (now - ts < searchCacheTtlMs) {
@@ -348,58 +371,222 @@ class AudiusRepository(
             }
 
             val expandedQuery = expandRussianArtistAliases(trimmed)
-            coroutineScope {
-                val ytDeferred = async {
-                    withTimeoutOrNull(7500L) {
+            val singleLimit = limit.coerceAtLeast(28)
+
+            val finalResults = when (platform) {
+                SearchPlatform.LOCAL -> emptyList()
+                SearchPlatform.YOUTUBE_MUSIC -> {
+                    val ytTracks = withTimeoutOrNull(8500L) {
                         FullStreamResolver.searchYouTubeMusic(
                             query = expandedQuery,
-                            limit = limit.coerceAtMost(20),
+                            limit = singleLimit,
                         )
                     }.orEmpty()
+                    if (ytTracks.isNotEmpty()) onPartialResults(ytTracks)
+                    enrichTracksArtwork(ytTracks, maxNetworkLookups = 8)
                 }
-                val scDeferred = async {
-                    withTimeoutOrNull(6500L) {
+                SearchPlatform.SOUNDCLOUD -> {
+                    val scTracks = withTimeoutOrNull(8000L) {
                         FullStreamResolver.searchSoundCloud(
                             query = expandedQuery,
-                            limit = 14,
+                            limit = singleLimit,
                         )
                     }.orEmpty()
+                    if (scTracks.isNotEmpty()) onPartialResults(scTracks)
+                    enrichTracksArtwork(scTracks, maxNetworkLookups = 8)
                 }
-                val audiusDeferred = async {
-                    withTimeoutOrNull(5000L) {
-                        runCatching {
-                            val encoded = URLEncoder.encode(expandedQuery, "UTF-8")
-                            val body = executeGet(
-                                pathAndQuery = "/tracks/search?query=$encoded&app_name=$appName&limit=$limit",
-                                httpClient = searchClient,
-                            )
-                            json.decodeFromString<AudiusTrackListResponse>(body).data
-                                .filter { it.id.isNotBlank() && it.title.isNotBlank() && it.duration >= 45 }
-                                .map { dtoToEntity(it, forceLiked = false) }
-                        }.getOrDefault(emptyList())
+                SearchPlatform.DEEZER -> {
+                    val dzTracks = withTimeoutOrNull(6500L) {
+                        searchDeezerTracks(
+                            query = expandedQuery,
+                            limit = singleLimit,
+                        )
                     }.orEmpty()
+                    if (dzTracks.isNotEmpty()) onPartialResults(dzTracks)
+                    dzTracks
                 }
+                SearchPlatform.AUDIUS -> {
+                    val audiusTracks = withTimeoutOrNull(6500L) {
+                        searchAudiusTracks(expandedQuery, limit = singleLimit)
+                    }.orEmpty()
+                    if (audiusTracks.isNotEmpty()) onPartialResults(audiusTracks)
+                    enrichTracksArtwork(audiusTracks, maxNetworkLookups = 8)
+                }
+                SearchPlatform.ALL -> coroutineScope {
+                    val ytDeferred = async {
+                        withTimeoutOrNull(7500L) {
+                            FullStreamResolver.searchYouTubeMusic(
+                                query = expandedQuery,
+                                limit = limit.coerceAtMost(18),
+                            )
+                        }.orEmpty()
+                    }
+                    val scDeferred = async {
+                        withTimeoutOrNull(6500L) {
+                            FullStreamResolver.searchSoundCloud(
+                                query = expandedQuery,
+                                limit = 14,
+                            )
+                        }.orEmpty()
+                    }
+                    val dzDeferred = async {
+                        withTimeoutOrNull(5000L) {
+                            searchDeezerTracks(
+                                query = expandedQuery,
+                                limit = 12,
+                            )
+                        }.orEmpty()
+                    }
+                    val audiusDeferred = async {
+                        withTimeoutOrNull(5000L) {
+                            searchAudiusTracks(expandedQuery, limit = limit.coerceAtMost(16))
+                        }.orEmpty()
+                    }
 
-                val ytTracks = ytDeferred.await()
-                if (ytTracks.isNotEmpty()) {
-                    onPartialResults(ytTracks)
-                }
+                    val ytTracks = ytDeferred.await()
+                    if (ytTracks.isNotEmpty()) {
+                        onPartialResults(ytTracks)
+                    }
 
-                val scTracks = scDeferred.await()
-                val audiusTracks = audiusDeferred.await()
-                val combined = LinkedHashMap<String, TrackEntity>(
-                    ytTracks.size + scTracks.size + audiusTracks.size,
-                )
-                (ytTracks + scTracks + audiusTracks).forEach { track ->
-                    combined.putIfAbsent(track.id, track)
+                    val scTracks = scDeferred.await()
+                    val dzTracks = dzDeferred.await()
+                    val audiusTracks = audiusDeferred.await()
+                    val combined = LinkedHashMap<String, TrackEntity>(
+                        ytTracks.size + scTracks.size + dzTracks.size + audiusTracks.size,
+                    )
+                    (ytTracks + scTracks + dzTracks + audiusTracks).forEach { track ->
+                        combined.putIfAbsent(track.id, track)
+                    }
+                    enrichTracksArtwork(combined.values.toList(), maxNetworkLookups = 8)
                 }
-                val finalResults = enrichTracksArtwork(combined.values.toList(), maxNetworkLookups = 8)
-                if (finalResults.isNotEmpty()) {
-                    searchCache[cacheKey] = System.currentTimeMillis() to finalResults
-                }
-                finalResults
             }
+
+            if (finalResults.isNotEmpty()) {
+                searchCache[cacheKey] = System.currentTimeMillis() to finalResults
+            }
+            finalResults
         }
+    }
+
+    private suspend fun searchAudiusTracks(expandedQuery: String, limit: Int): List<TrackEntity> {
+        return runCatching {
+            val encoded = URLEncoder.encode(expandedQuery, "UTF-8")
+            val body = executeGet(
+                pathAndQuery = "/tracks/search?query=$encoded&app_name=$appName&limit=$limit",
+                httpClient = searchClient,
+            )
+            json.decodeFromString<AudiusTrackListResponse>(body).data
+                .filter { it.id.isNotBlank() && it.title.isNotBlank() && it.duration >= 45 }
+                .map { dtoToEntity(it, forceLiked = false) }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun searchDeezerTracks(query: String, limit: Int): List<TrackEntity> {
+        return runCatching {
+            val encoded = URLEncoder.encode(query.trim(), "UTF-8")
+            val req = Request.Builder()
+                .url("https://api.deezer.com/search/track?q=$encoded&limit=${limit.coerceIn(1, 50)}")
+                .header("Accept", "application/json")
+                .header("User-Agent", FullStreamResolver.DEFAULT_BROWSER_USER_AGENT)
+                .get()
+                .build()
+            val body = searchClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching emptyList()
+                resp.body?.string().orEmpty()
+            }
+            if (body.isBlank()) return@runCatching emptyList()
+            val root = json.parseToJsonElement(body).jsonObject
+            val dataArr = root["data"] as? JsonArray ?: return@runCatching emptyList()
+            val now = System.currentTimeMillis()
+            dataArr.mapNotNull { el ->
+                val obj = el as? JsonObject ?: return@mapNotNull null
+                val rawId = obj["id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val title = obj["title"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                if (rawId.isBlank() || title.isBlank()) return@mapNotNull null
+                val artist = (obj["artist"] as? JsonObject)?.get("name")?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val durationSec = obj["duration"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 180L
+                val durationMs = (durationSec.coerceAtLeast(30L) * 1000L)
+                val rank = obj["rank"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0
+                val isExplicit = obj["explicit_lyrics"]?.jsonPrimitive?.booleanOrNull == true
+                val albumObj = obj["album"] as? JsonObject
+                val albumTitle = albumObj?.get("title")?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+                val coverUrl = listOf("cover_xl", "cover_big", "cover_medium", "cover")
+                    .firstNotNullOfOrNull { key ->
+                        albumObj?.get(key)?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("http") }
+                    }
+                val trackId = "dz_$rawId"
+                fun encodeParam(value: String): String =
+                    URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+                val searchQ = listOf(artist, title).filter { it.isNotBlank() }.joinToString(" ")
+                val lazyUri = "soundlapa://resolve-full?id=${encodeParam(trackId)}" +
+                    "&q=${encodeParam(searchQ)}" +
+                    "&artist=${encodeParam(artist)}" +
+                    "&title=${encodeParam(title)}" +
+                    "&dur=$durationMs"
+                if (isExplicit) {
+                    ExplicitContentDetector.markPreDetectedExplicit(trackId)
+                }
+                TrackEntity(
+                    id = trackId,
+                    title = title,
+                    artist = artist.ifBlank { "Deezer Artist" },
+                    genre = "Deezer",
+                    durationMs = durationMs,
+                    waveformJson = TrackEntity.encodeWaveform(TrackEntity.defaultWaveform()),
+                    cachedFilePath = null,
+                    sourceUri = lazyUri,
+                    coverArtPath = coverUrl,
+                    accentColorHex = 0xFFA238FFL,
+                    secondaryColorHex = 0xFF6B21A8L,
+                    isUserUpload = false,
+                    isAutoImported = false,
+                    isCachedOffline = false,
+                    fileSizeBytes = 0L,
+                    playCount = rank.coerceAtLeast(0),
+                    likeCount = 0,
+                    isLiked = false,
+                    description = "Deezer",
+                    createdAt = now,
+                    albumTitle = albumTitle,
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun searchDeezerArtists(query: String, limit: Int): List<SearchArtistProfile> {
+        return runCatching {
+            val encoded = URLEncoder.encode(query.trim(), "UTF-8")
+            val req = Request.Builder()
+                .url("https://api.deezer.com/search/artist?q=$encoded&limit=${limit.coerceIn(1, 10)}")
+                .header("Accept", "application/json")
+                .header("User-Agent", FullStreamResolver.DEFAULT_BROWSER_USER_AGENT)
+                .get()
+                .build()
+            val body = searchClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching emptyList()
+                resp.body?.string().orEmpty()
+            }
+            if (body.isBlank()) return@runCatching emptyList()
+            val dataArr = json.parseToJsonElement(body).jsonObject["data"] as? JsonArray ?: return@runCatching emptyList()
+            dataArr.mapNotNull { el ->
+                val obj = el as? JsonObject ?: return@mapNotNull null
+                val rawId = obj["id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                val name = obj["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                if (rawId.isBlank() || name.isBlank()) return@mapNotNull null
+                val avatar = listOf("picture_xl", "picture_big", "picture_medium", "picture")
+                    .firstNotNullOfOrNull { key ->
+                        obj[key]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("http") }
+                    }
+                val fans = obj["nb_fan"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0
+                SearchArtistProfile(
+                    id = "dz_art_$rawId",
+                    name = name,
+                    avatarUrl = avatar,
+                    sourceLabel = "Deezer",
+                    followersCount = fans,
+                )
+            }
+        }.getOrDefault(emptyList())
     }
 
     private fun expandRussianArtistAliases(raw: String): String {
@@ -623,7 +810,11 @@ class AudiusRepository(
     suspend fun searchArtistProfiles(
         query: String,
         limit: Int = 6,
+        platform: SearchPlatform = SearchPlatform.ALL,
     ): List<SearchArtistProfile> = withContext(Dispatchers.IO) {
+        if (platform == SearchPlatform.LOCAL || platform == SearchPlatform.YOUTUBE_MUSIC) {
+            return@withContext emptyList()
+        }
         val trimmed = query.trim()
         if (trimmed.length < 2) return@withContext emptyList()
         val expanded = expandRussianArtistAliases(trimmed)
@@ -631,58 +822,82 @@ class AudiusRepository(
         val normExpanded = normalizeStrictToken(expanded)
 
         coroutineScope {
-            val spDeferred = async {
-                withTimeoutOrNull(5500L) {
-                    SpotifyCatalogClient.searchArtists(expanded, limit = 5).map { sp ->
-                        SearchArtistProfile(
-                            id = "sp_art_${sp.id}",
-                            name = sp.name,
-                            avatarUrl = sp.avatarUrl,
-                            sourceLabel = "Spotify",
-                            followersCount = sp.followers,
-                            spotifyId = sp.id,
-                        )
-                    }
-                }.orEmpty()
+            val spDeferred = if (platform == SearchPlatform.ALL) {
+                async {
+                    withTimeoutOrNull(5500L) {
+                        SpotifyCatalogClient.searchArtists(expanded, limit = 5).map { sp ->
+                            SearchArtistProfile(
+                                id = "sp_art_${sp.id}",
+                                name = sp.name,
+                                avatarUrl = sp.avatarUrl,
+                                sourceLabel = "Spotify",
+                                followersCount = sp.followers,
+                                spotifyId = sp.id,
+                            )
+                        }
+                    }.orEmpty()
+                }
+            } else {
+                null
             }
-            val scDeferred = async {
-                withTimeoutOrNull(4500L) {
-                    FullStreamResolver.searchSoundCloudUsers(expanded, limit = 5).map { sc ->
-                        SearchArtistProfile(
-                            id = "sc_art_${abs(sc.url.hashCode())}",
-                            name = sc.name,
-                            avatarUrl = sc.avatarUrl,
-                            sourceLabel = "SoundCloud",
-                            followersCount = sc.subscriberCount.toInt().coerceAtLeast(0),
-                            soundCloudUrl = sc.url,
-                        )
-                    }
-                }.orEmpty()
+            val scDeferred = if (platform == SearchPlatform.ALL || platform == SearchPlatform.SOUNDCLOUD) {
+                async {
+                    withTimeoutOrNull(4500L) {
+                        FullStreamResolver.searchSoundCloudUsers(expanded, limit = 5).map { sc ->
+                            SearchArtistProfile(
+                                id = "sc_art_${abs(sc.url.hashCode())}",
+                                name = sc.name,
+                                avatarUrl = sc.avatarUrl,
+                                sourceLabel = "SoundCloud",
+                                followersCount = sc.subscriberCount.toInt().coerceAtLeast(0),
+                                soundCloudUrl = sc.url,
+                            )
+                        }
+                    }.orEmpty()
+                }
+            } else {
+                null
             }
-            val audiusDeferred = async {
-                withTimeoutOrNull(3500L) {
-                    runCatching {
-                        val encoded = URLEncoder.encode(expanded, "UTF-8")
-                        val usersBody = executeGet(
-                            "/users/search?query=$encoded&app_name=$appName&limit=3",
-                            httpClient = searchClient,
-                        )
-                        json.decodeFromString<AudiusUserListResponse>(usersBody).data
-                            .filter { it.name.isNotBlank() }
-                            .map { u ->
-                                SearchArtistProfile(
-                                    id = "audius_art_${u.id}",
-                                    name = u.name.trim(),
-                                    avatarUrl = u.profilePicture?.large ?: u.profilePicture?.medium ?: u.profilePicture?.small,
-                                    sourceLabel = "Audius",
-                                    followersCount = 0,
-                                )
-                            }
-                    }.getOrDefault(emptyList())
-                }.orEmpty()
+            val dzDeferred = if (platform == SearchPlatform.ALL || platform == SearchPlatform.DEEZER) {
+                async {
+                    withTimeoutOrNull(4000L) {
+                        searchDeezerArtists(expanded, limit = 5)
+                    }.orEmpty()
+                }
+            } else {
+                null
+            }
+            val audiusDeferred = if (platform == SearchPlatform.ALL || platform == SearchPlatform.AUDIUS) {
+                async {
+                    withTimeoutOrNull(3500L) {
+                        runCatching {
+                            val encoded = URLEncoder.encode(expanded, "UTF-8")
+                            val usersBody = executeGet(
+                                "/users/search?query=$encoded&app_name=$appName&limit=4",
+                                httpClient = searchClient,
+                            )
+                            json.decodeFromString<AudiusUserListResponse>(usersBody).data
+                                .filter { it.name.isNotBlank() }
+                                .map { u ->
+                                    SearchArtistProfile(
+                                        id = "audius_art_${u.id}",
+                                        name = u.name.trim(),
+                                        avatarUrl = u.profilePicture?.large ?: u.profilePicture?.medium ?: u.profilePicture?.small,
+                                        sourceLabel = "Audius",
+                                        followersCount = 0,
+                                    )
+                                }
+                        }.getOrDefault(emptyList())
+                    }.orEmpty()
+                }
+            } else {
+                null
             }
 
-            val allCandidates = spDeferred.await() + scDeferred.await() + audiusDeferred.await()
+            val allCandidates = spDeferred?.await().orEmpty() +
+                scDeferred?.await().orEmpty() +
+                dzDeferred?.await().orEmpty() +
+                audiusDeferred?.await().orEmpty()
             val merged = LinkedHashMap<String, SearchArtistProfile>()
             for (cand in allCandidates) {
                 val key = normalizeStrictToken(cand.name)

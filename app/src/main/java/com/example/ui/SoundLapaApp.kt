@@ -85,13 +85,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
-import androidx.navigation.compose.NavHost
-import androidx.navigation.compose.composable
-import androidx.navigation.compose.currentBackStackEntryAsState
-import androidx.navigation.compose.rememberNavController
 import coil.imageLoader
 import coil.request.ImageRequest
 import coil.size.Precision
+import com.example.BuildConfig
 import com.example.R
 import com.example.SoundLapaApplication
 import com.example.ui.cache.PlaylistVisualCache
@@ -110,10 +107,13 @@ import com.example.ui.components.EditTrackDialog
 import com.example.ui.components.FloatingMiniPlayer
 import com.example.ui.components.HapticConfig
 import com.example.ui.components.ImportPlaylistModalDialog
+import com.example.ui.components.KeepAliveMainTabHost
 import com.example.ui.components.LiquidBottomNavBar
 import com.example.ui.components.LiquidNavigationRail
+import com.example.ui.components.LocalDeferHeavyBannerVideo
 import com.example.ui.components.LocalHapticsConfig
 import com.example.ui.components.LocalOnTopBannerReady
+import com.example.ui.components.MainTabNavController
 import com.example.ui.components.NetworkReconnectedBanner
 import com.example.ui.components.OfflineNetworkErrorBanner
 import com.example.ui.components.QueueBottomSheet
@@ -124,6 +124,7 @@ import com.example.ui.components.StartupReadinessEvaluator
 import com.example.ui.components.SystemUtilityTopBar
 import com.example.ui.components.TrackOptionsBottomSheet
 import com.example.ui.components.UploadTracksBottomSheet
+import com.example.ui.components.rememberMainTabNavController
 import com.example.ui.components.rememberSoundLapaHaptics
 import com.example.ui.components.splitArtistCredits
 import com.example.ui.i18n.LocalAppStrings
@@ -133,6 +134,7 @@ import com.example.ui.screens.ArtistProfileScreen
 import com.example.ui.screens.BannedAccountScreen
 import com.example.ui.screens.ChangelogHistoryScreen
 import com.example.ui.screens.CollectionFeedScreen
+import com.example.ui.screens.ForceUpdateScreen
 import com.example.ui.screens.DeveloperScreen
 import com.example.ui.screens.EasterEggScreen
 import com.example.ui.screens.GoogleAuthScreen
@@ -177,20 +179,12 @@ object SearchRoute
 @Serializable
 object LibraryRoute
 
-private val SilkyEaseOut = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
-
 private data class TrackOptionsMenuTarget(
     val track: TrackEntity,
     val playlistId: String? = null,
     val canMoveUp: Boolean = false,
     val canMoveDown: Boolean = false,
 )
-
-private fun tabIndexForRoute(route: String?): Int = when {
-    route?.contains("SearchRoute") == true -> 1
-    route?.contains("LibraryRoute") == true -> 2
-    else -> 0
-}
 
 @Composable
 fun SoundLapaApp(
@@ -271,8 +265,7 @@ fun SoundLapaApp(
                         null
                     } else {
                         val databaseId = application.getString(R.string.firestore_database_id)
-                        val db = FirebaseFirestore.getInstance(databaseId)
-                        CloudLibraryRepository(db, Firebase.auth)
+                        CloudLibraryRepository.lazyForDatabase(databaseId, Firebase.auth)
                     }
                     SoundLapaViewModel(
                         application = application,
@@ -374,48 +367,24 @@ private fun SoundLapaAuthenticatedShell(
             return minOf(stageCapMs, totalRemaining)
         }
 
-        // Stage 1 (10% -> 24%): Local Room DB + preferences + user profile hydration in parallel
+        // Stage 1: Wait only for local Room DB hydration (typically <30ms since Application pre-opens SQLite on IO).
         startupProgress = StartupProgressState(
-            progress = 0.10f,
+            progress = 0.25f,
             stage = StartupBootStage.INITIALIZING,
         )
-        coroutineScope {
-            val localHydration = async {
-                val budget = remainingBudgetMs(2500L)
-                if (budget > 0L) {
-                    withTimeoutOrNull(budget) {
-                        viewModel.isLocalLibraryHydrated.first { it }
-                    }
-                }
+        val localBudget = remainingBudgetMs(600L)
+        if (localBudget > 0L) {
+            withTimeoutOrNull(localBudget) {
+                viewModel.isLocalLibraryHydrated.first { it }
             }
-            val profileHydration = async {
-                val budget = remainingBudgetMs(1600L)
-                if (budget > 0L) {
-                    withTimeoutOrNull(budget) {
-                        viewModel.isProfileHydrated.first { it }
-                    }
-                }
-            }
-            localHydration.await()
-            profileHydration.await()
         }
 
-        // Stage 2 (24% -> 46%): Wait for full visible Home sections (Quick Picks + Recommendations + Trending)
+        // Stage 2: Wait for first Home sections emission (instant when Room cache is populated).
         startupProgress = StartupProgressState(
-            progress = 0.24f,
+            progress = 0.65f,
             stage = StartupBootStage.HYDRATING_FEED,
         )
-        val feedBudget = remainingBudgetMs(6500L)
-        if (feedBudget > 0L) {
-            withTimeoutOrNull(feedBudget) {
-                viewModel.isInitialFeedSettled.first { it }
-            }
-        }
-        startupProgress = StartupProgressState(
-            progress = 0.36f,
-            stage = StartupBootStage.HYDRATING_FEED,
-        )
-        val sectionsBudget = remainingBudgetMs(5500L)
+        val sectionsBudget = remainingBudgetMs(950L)
         if (sectionsBudget > 0L) {
             withTimeoutOrNull(sectionsBudget) {
                 viewModel.homeUiState.first { home ->
@@ -435,177 +404,19 @@ private fun SoundLapaAuthenticatedShell(
             }
         }
 
-        // Stage 3 (46% -> 76%): Pre-warm ALL visible Home & mini-player artwork using exact Coil keys/sizes
-        val snapshot = latestUiState
-        val homeSnapshot = latestHomeState
-        val dataSaver = snapshot.settings.dataSaverEnabled
-        val isOnline = snapshot.isOnline
-
-        data class CoverWarmTarget(
-            val requestData: Any,
-            val sizePx: Int,
-            val memoryKey: String?,
-            val isOpaqueCover: Boolean = true,
-        )
-
-        val warmTargets = LinkedHashMap<String, CoverWarmTarget>()
-        fun addWarmTarget(rawPath: String?, targetSizePx: Int, isOpaqueCover: Boolean = true) {
-            val effectiveSize = if (dataSaver) minOf(targetSizePx, 360) else targetSizePx
-            val resolved = resolveCoverImageData(
-                rawPath = rawPath,
-                dataSaver = dataSaver,
-                useFallbackUrl = false,
-            ) ?: return
-            val sourceKey = resolved.toString()
-            if (!isOnline && (sourceKey.startsWith("http://", true) || sourceKey.startsWith("https://", true))) {
-                return
-            }
-            val memKey = if (effectiveSize <= 240) {
-                PlaylistVisualCache.canonicalThumbMemoryKey(sourceKey, effectiveSize)
-            } else {
-                null
-            }
-            val dedupKey = "${sourceKey}|$effectiveSize"
-            if (!warmTargets.containsKey(dedupKey)) {
-                warmTargets[dedupKey] = CoverWarmTarget(
-                    requestData = resolved,
-                    sizePx = effectiveSize,
-                    memoryKey = memKey,
-                    isOpaqueCover = isOpaqueCover,
-                )
+        // Stage 3: Wait at most 1 draw frame for Home layout (never block on network covers, video codecs, or ring animation).
+        val drawBudget = remainingBudgetMs(120L)
+        if (drawBudget > 0L && !isPopulatedHomeDrawn) {
+            withTimeoutOrNull(drawBudget) {
+                snapshotFlow { isPopulatedHomeDrawn }.first { it }
             }
         }
-
-        homeSnapshot.quickPickRows.flatten().take(6).forEach { addWarmTarget(it.coverArtPath, 256) }
-        homeSnapshot.recommendedTracks.take(6).forEach { addWarmTarget(it.coverArtPath, 360) }
-        homeSnapshot.trendingCarousel.take(6).forEach { addWarmTarget(it.coverArtPath, 360) }
-        homeSnapshot.filteredTracks.take(5).forEach { addWarmTarget(it.coverArtPath, 224) }
-        snapshot.currentTrack?.let { addWarmTarget(it.coverArtPath, 220) }
-        snapshot.cloudSync.photoUrl?.takeIf { it.isNotBlank() }?.let { addWarmTarget(it, 128, isOpaqueCover = false) }
-
-        val targetsList = warmTargets.values.toList()
-        startupProgress = StartupProgressState(
-            progress = 0.46f,
-            stage = StartupBootStage.WARMING_COVERS,
-            loadedCovers = 0,
-            totalCovers = targetsList.size,
-        )
-
-        val prewarmBudget = remainingBudgetMs(4500L)
-        if (targetsList.isNotEmpty() && prewarmBudget > 0L) {
-            val imageLoader = context.imageLoader
-            val counter = AtomicInteger(0)
-            withTimeoutOrNull(prewarmBudget) {
-                coroutineScope {
-                    targetsList.map { target ->
-                        async {
-                            runCatching {
-                                imageLoader.execute(
-                                    ImageRequest.Builder(context)
-                                        .data(target.requestData)
-                                        .size(target.sizePx)
-                                        .precision(
-                                            if (target.sizePx >= 480) Precision.EXACT else Precision.INEXACT,
-                                        )
-                                        .apply {
-                                            if (target.memoryKey != null) {
-                                                memoryCacheKey(target.memoryKey)
-                                            }
-                                            if (target.isOpaqueCover) {
-                                                bitmapConfig(android.graphics.Bitmap.Config.RGB_565)
-                                            }
-                                        }
-                                        .allowHardware(true)
-                                        .build(),
-                                )
-                            }
-                            val done = counter.incrementAndGet()
-                            val fraction = 0.46f + 0.30f * (done.toFloat() / targetsList.size.toFloat())
-                            startupProgress = StartupProgressState(
-                                progress = fraction.coerceIn(0.46f, 0.76f),
-                                stage = StartupBootStage.WARMING_COVERS,
-                                loadedCovers = done,
-                                totalCovers = targetsList.size,
-                            )
-                        }
-                    }.awaitAll()
-                }
-            }
-        }
-
-        // Stage 4 (76% -> 96%): Strict visual render barrier within remaining 10s budget:
-        // Wait for TopBannerVideo first frame AND real populated Home draw pass AND all mounted visible AsyncImages.
-        startupProgress = StartupProgressState(
-            progress = 0.78f,
-            stage = StartupBootStage.WARMING_COVERS,
-            loadedCovers = targetsList.size,
-            totalCovers = targetsList.size,
-        )
-
-        val renderGateBudget = remainingBudgetMs()
-        if (renderGateBudget > 0L) {
-            withTimeoutOrNull(renderGateBudget) {
-                coroutineScope {
-                    val waitHomeDrawn = async {
-                        snapshotFlow { isPopulatedHomeDrawn }.first { it }
-                    }
-                    val waitBannerFirstFrame = async {
-                        snapshotFlow { isTopBannerReady || latestUiState.settings.batterySaverEnabled }.first { it }
-                    }
-                    waitHomeDrawn.await()
-                    waitBannerFirstFrame.await()
-                }
-            }
-        }
-
-        startupProgress = StartupProgressState(
-            progress = 0.84f,
-            stage = StartupBootStage.WARMING_COVERS,
-            loadedCovers = startupArtworkTracker.snapshot.value.settled,
-            totalCovers = maxOf(targetsList.size, startupArtworkTracker.snapshot.value.registered),
-        )
-
-        // Allow 2 real frames after populated Home draw so EVERY visible TrackCoverArtwork
-        // across Quick Picks, Recommendations, Trending, and For You has registered itself.
-        withFrameNanos { }
-        withFrameNanos { }
-
-        val coversRenderBudget = remainingBudgetMs()
-        if (coversRenderBudget > 0L) {
-            withTimeoutOrNull(coversRenderBudget) {
-                startupArtworkTracker.snapshot.first { artProgress ->
-                    if (artProgress.registered > 0) {
-                        val ratio = artProgress.settled.toFloat() / artProgress.registered.toFloat()
-                        val blended = (0.84f + 0.13f * ratio).coerceIn(0.84f, 0.97f)
-                        startupProgress = StartupProgressState(
-                            progress = blended,
-                            stage = StartupBootStage.WARMING_COVERS,
-                            loadedCovers = artProgress.settled,
-                            totalCovers = artProgress.registered,
-                        )
-                    }
-                    if (targetsList.isEmpty() && artProgress.registered == 0) {
-                        true
-                    } else {
-                        artProgress.allSettled
-                    }
-                }
-            }
-        }
-
-        // Stage 5 (97% -> 100%): Guarantee two fully drawn display frames with settled covers & banner
-        withFrameNanos { }
         withFrameNanos { }
 
         startupProgress = StartupProgressState(
             progress = 1f,
             stage = StartupBootStage.READY,
-            loadedCovers = maxOf(targetsList.size, startupArtworkTracker.snapshot.value.settled),
-            totalCovers = maxOf(targetsList.size, startupArtworkTracker.snapshot.value.registered),
         )
-        withTimeoutOrNull(450L) {
-            snapshotFlow { isStartupRingCompleted }.first { it }
-        }
         isStartupReady = true
         viewModel.markStartupUiUnlocked()
     }
@@ -669,14 +480,9 @@ private fun SoundLapaAuthenticatedShell(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    val navController = rememberNavController()
-    val backStackEntry by navController.currentBackStackEntryAsState()
-    val currentRoute = backStackEntry?.destination?.route
-    val selectedTab = when {
-        currentRoute?.contains("SearchRoute") == true -> SoundLapaTab.SEARCH
-        currentRoute?.contains("LibraryRoute") == true -> SoundLapaTab.LIBRARY
-        else -> SoundLapaTab.HOME
-    }
+    // Isolated tab controller — never read .selectedTab directly in SoundLapaAuthenticatedShell
+    // so tab switches trigger 0 recompositions of the root shell, TopBannerVideo, or overlays.
+    val tabNavController = rememberMainTabNavController()
 
     val appStrings = remember(state.settings.appLanguage) {
         stringsForLanguage(state.settings.appLanguage)
@@ -695,6 +501,7 @@ private fun SoundLapaAuthenticatedShell(
             LocalReducedMotion provides state.settings.batterySaverEnabled,
             LocalStartupArtworkTracker provides if (!isStartupReady) startupArtworkTracker else null,
             LocalOnTopBannerReady provides if (!isStartupReady) { { isTopBannerReady = true } } else null,
+            LocalDeferHeavyBannerVideo provides !isStartupReady,
             LocalHapticsConfig provides HapticConfig(
                 enabled = state.settings.hapticsEnabled,
                 intensityPercent = state.settings.hapticIntensity,
@@ -720,6 +527,20 @@ private fun SoundLapaAuthenticatedShell(
                             )
                         }
                     },
+                )
+                return@CompositionLocalProvider
+            }
+
+            val personalForcedUpdate = state.cloudSync.userForcedUpdate
+                ?.takeIf { it.isUpdateRequiredFor(BuildConfig.VERSION_CODE) }
+            val globalUpdatePolicy = state.cloudSync.appUpdatePolicy
+                ?.takeIf { it.isUpdateRequiredFor(BuildConfig.VERSION_CODE) }
+            val effectiveUpdatePolicy = personalForcedUpdate?.toEffectivePolicy(state.cloudSync.appUpdatePolicy)
+                ?: globalUpdatePolicy
+            if (effectiveUpdatePolicy != null && !state.cloudSync.isVerifiedDeveloper) {
+                ForceUpdateScreen(
+                    policy = effectiveUpdatePolicy,
+                    isImmediateOverride = personalForcedUpdate?.requireImmediate == true,
                 )
                 return@CompositionLocalProvider
             }
@@ -774,16 +595,7 @@ private fun SoundLapaAuthenticatedShell(
                 if (showChangelogHistory) {
                     showChangelogHistory = false
                 }
-                val route: Any = when (tab) {
-                    SoundLapaTab.HOME -> HomeRoute
-                    SoundLapaTab.SEARCH -> SearchRoute
-                    SoundLapaTab.LIBRARY -> LibraryRoute
-                }
-                navController.navigate(route) {
-                    popUpTo(HomeRoute) { saveState = true }
-                    launchSingleTop = true
-                    restoreState = true
-                }
+                tabNavController.selectTab(tab)
             }
 
             fun openDownloadedTracksOffline() {
@@ -886,8 +698,8 @@ private fun SoundLapaAuthenticatedShell(
 
                 Row(modifier = Modifier.fillMaxSize()) {
                     if (useRail) {
-                        LiquidNavigationRail(
-                            selectedTab = selectedTab,
+                        FloatingNavigationRailSlot(
+                            tabNavController = tabNavController,
                             onSelectTab = stableOnSelectTab,
                             modifier = Modifier
                                 .fillMaxHeight()
@@ -949,48 +761,11 @@ private fun SoundLapaAuthenticatedShell(
                                 )
                             }
 
-                            NavHost(
-                                navController = navController,
-                                startDestination = HomeRoute,
+                            KeepAliveMainTabHost(
+                                controller = tabNavController,
+                                isStartupReady = isStartupReady,
                                 modifier = Modifier.weight(1f),
-                                enterTransition = {
-                                    val from = tabIndexForRoute(initialState.destination.route)
-                                    val to = tabIndexForRoute(targetState.destination.route)
-                                    val dir = if (to >= from) 1 else -1
-                                    slideInHorizontally(
-                                        animationSpec = tween(290, easing = SilkyEaseOut),
-                                    ) { fullWidth -> dir * fullWidth } +
-                                        fadeIn(animationSpec = tween(210, easing = FastOutSlowInEasing))
-                                },
-                                exitTransition = {
-                                    val from = tabIndexForRoute(initialState.destination.route)
-                                    val to = tabIndexForRoute(targetState.destination.route)
-                                    val dir = if (to >= from) 1 else -1
-                                    slideOutHorizontally(
-                                        animationSpec = tween(290, easing = SilkyEaseOut),
-                                    ) { fullWidth -> -dir * (fullWidth / 3) } +
-                                        fadeOut(animationSpec = tween(170, easing = FastOutSlowInEasing))
-                                },
-                                popEnterTransition = {
-                                    val from = tabIndexForRoute(initialState.destination.route)
-                                    val to = tabIndexForRoute(targetState.destination.route)
-                                    val dir = if (to >= from) 1 else -1
-                                    slideInHorizontally(
-                                        animationSpec = tween(290, easing = SilkyEaseOut),
-                                    ) { fullWidth -> dir * fullWidth } +
-                                        fadeIn(animationSpec = tween(210, easing = FastOutSlowInEasing))
-                                },
-                                popExitTransition = {
-                                    val from = tabIndexForRoute(initialState.destination.route)
-                                    val to = tabIndexForRoute(targetState.destination.route)
-                                    val dir = if (to >= from) 1 else -1
-                                    slideOutHorizontally(
-                                        animationSpec = tween(290, easing = SilkyEaseOut),
-                                    ) { fullWidth -> -dir * (fullWidth / 3) } +
-                                        fadeOut(animationSpec = tween(170, easing = FastOutSlowInEasing))
-                                },
-                            ) {
-                                composable<HomeRoute> {
+                                homeContent = {
                                     val quickPicksQueue = remember(homeState.quickPickRows) {
                                         homeState.quickPickRows.flatten()
                                     }
@@ -1048,9 +823,8 @@ private fun SoundLapaAuthenticatedShell(
                                             isPopulatedHomeDrawn = true
                                         },
                                     )
-                                }
-
-                                composable<SearchRoute> {
+                                },
+                                searchContent = {
                                     SearchScreen(
                                         state = state,
                                         onQueryChange = { viewModel.updateSearchQuery(it) },
@@ -1062,6 +836,7 @@ private fun SoundLapaAuthenticatedShell(
                                             }
                                         },
                                         onClearQuery = { viewModel.updateSearchQuery("") },
+                                        onSelectPlatform = viewModel::selectSearchPlatform,
                                         onRemoveHistoryItem = viewModel::removeSearchHistoryItem,
                                         onClearHistory = viewModel::clearSearchHistory,
                                         onPlayTrack = { track, results ->
@@ -1086,13 +861,13 @@ private fun SoundLapaAuthenticatedShell(
                                         },
                                         bottomContentPadding = bottomOverlaySpace,
                                     )
-                                }
-
-                                composable<LibraryRoute> {
+                                },
+                                libraryContent = { isLibraryTabActiveProvider ->
                                     val requestedLibrarySection by viewModel.requestedLibrarySection.collectAsStateWithLifecycle()
                                     val statsBackupState by viewModel.statsBackupState.collectAsStateWithLifecycle()
                                     LibraryScreen(
                                         state = state,
+                                        isTabActiveProvider = isLibraryTabActiveProvider,
                                         requestedSection = requestedLibrarySection,
                                         onConsumeRequestedSection = viewModel::consumeRequestedLibrarySection,
                                         onCreatePlaylist = { name, desc, coverUri ->
@@ -1156,8 +931,8 @@ private fun SoundLapaAuthenticatedShell(
                                         onClearStatsRestoreStatus = viewModel::clearStatsRestoreStatus,
                                         bottomContentPadding = bottomOverlaySpace,
                                     )
-                                }
-                            }
+                                },
+                            )
                         }
 
                         androidx.compose.animation.AnimatedVisibility(
@@ -1282,8 +1057,8 @@ private fun SoundLapaAuthenticatedShell(
                         }
 
                         if (!useRail) {
-                            LiquidBottomNavBar(
-                                selectedTab = selectedTab,
+                            FloatingBottomNavBarSlot(
+                                tabNavController = tabNavController,
                                 onSelectTab = stableOnSelectTab,
                                 modifier = Modifier
                                     .align(Alignment.BottomCenter)
@@ -1604,6 +1379,10 @@ private fun SoundLapaAuthenticatedShell(
                     onClearAudioPrefetchCache = viewModel::clearAudioPrefetchCacheOnly,
                     onClearImageCoverCache = viewModel::clearImageCoverCacheOnly,
                     onClearAllLocalCaches = viewModel::clearAllLocalCachesFromDev,
+                    onSaveUpdatePolicy = viewModel::saveAppUpdatePolicy,
+                    onClearUpdatePolicyMessage = viewModel::clearUpdatePolicyMessage,
+                    onForceUpdateUser = viewModel::forceUpdateDeveloperUser,
+                    onClearForcedUpdateUser = viewModel::clearForcedUpdateDeveloperUser,
                 )
             }
 
@@ -1734,9 +1513,8 @@ private fun SoundLapaAuthenticatedShell(
 
             AnimatedVisibility(
                 visible = !isStartupReady,
-                enter = fadeIn(animationSpec = tween(100)),
-                exit = fadeOut(animationSpec = SoundLapMotion.effectsDefault()) +
-                    scaleOut(targetScale = 1.04f, animationSpec = SoundLapMotion.spatialFast()),
+                enter = fadeIn(animationSpec = tween(80)),
+                exit = fadeOut(animationSpec = tween(150)),
             ) {
                 StartupLoadingOverlay(
                     state = startupProgress,
@@ -2160,5 +1938,38 @@ private fun ReconnectedBannerOverlay(
             onDismiss = viewModel::dismissReconnectedBanner,
         )
     }
+}
+
+/**
+ * Isolated leaf slot for [LiquidBottomNavBar] so observing [MainTabNavController.selectedTab]
+ * only recomposes the bottom bar and never recomposes the root app shell.
+ */
+@Composable
+private fun FloatingBottomNavBarSlot(
+    tabNavController: MainTabNavController,
+    onSelectTab: (SoundLapaTab) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    LiquidBottomNavBar(
+        selectedTab = tabNavController.selectedTab,
+        onSelectTab = onSelectTab,
+        modifier = modifier,
+    )
+}
+
+/**
+ * Isolated leaf slot for [LiquidNavigationRail] on medium/expanded screens.
+ */
+@Composable
+private fun FloatingNavigationRailSlot(
+    tabNavController: MainTabNavController,
+    onSelectTab: (SoundLapaTab) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    LiquidNavigationRail(
+        selectedTab = tabNavController.selectedTab,
+        onSelectTab = onSelectTab,
+        modifier = modifier,
+    )
 }
 

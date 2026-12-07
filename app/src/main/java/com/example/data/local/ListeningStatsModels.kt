@@ -98,6 +98,20 @@ object ListeningStatsAggregator {
             .take(2_500)
     }
 
+    fun canonicalTrackKey(
+        title: String,
+        artist: String,
+        fallbackTrackId: String,
+    ): String {
+        val cleanTitle = title.trim().lowercase().replace(Regex("""\s+"""), " ")
+        val cleanArtist = artist.trim().lowercase().replace(Regex("""\s+"""), " ")
+        return if (cleanTitle.isNotEmpty() && cleanArtist.isNotEmpty()) {
+            "$cleanTitle::$cleanArtist"
+        } else {
+            fallbackTrackId.trim()
+        }
+    }
+
     fun mergeEvents(
         local: List<ListeningPlayEvent>,
         remote: List<ListeningPlayEvent>,
@@ -106,17 +120,19 @@ object ListeningStatsAggregator {
         val merged = LinkedHashMap<Pair<Long, String>, ListeningPlayEvent>(local.size + remote.size)
         for (ev in local + remote) {
             if (ev.trackId.isBlank()) continue
-            val key = ev.dayEpoch to ev.trackId
+            val canonical = canonicalTrackKey(ev.title, ev.artist, ev.trackId)
+            val key = ev.dayEpoch to canonical
             val existing = merged[key]
+            val clampedMs = ev.listenedMs.coerceIn(0L, ONE_DAY_MS)
             if (existing == null) {
-                merged[key] = ev
+                merged[key] = ev.copy(listenedMs = clampedMs)
             } else {
                 merged[key] = existing.copy(
                     title = existing.title.ifBlank { ev.title },
                     artist = existing.artist.ifBlank { ev.artist },
                     genre = existing.genre.ifBlank { ev.genre },
                     coverArtPath = existing.coverArtPath ?: ev.coverArtPath,
-                    listenedMs = maxOf(existing.listenedMs, ev.listenedMs),
+                    listenedMs = maxOf(existing.listenedMs, clampedMs),
                     playCount = maxOf(existing.playCount, ev.playCount),
                     lastPlayedAtMs = maxOf(existing.lastPlayedAtMs, ev.lastPlayedAtMs),
                 )
@@ -129,35 +145,18 @@ object ListeningStatsAggregator {
         events: List<ListeningPlayEvent>,
         period: ListeningStatsPeriod,
         nowMs: Long = System.currentTimeMillis(),
+        @Suppress("UNUSED_PARAMETER")
         fallbackHistory: List<ListeningHistoryEntry> = emptyList(),
     ): ListeningStatsSnapshot {
         val cutoffDay = dayEpochFor(nowMs - period.windowMs)
-        val filtered = events.filter {
-            it.dayEpoch >= cutoffDay && (it.listenedMs > 0L || it.playCount > 0)
-        }
-
-        // If user has legacy listening history entries from earlier app versions inside the window
-        // without detailed duration events yet, fold them in gently as fallback baselines.
-        val cutoffMs = nowMs - period.windowMs
-        val effectiveEvents = if (filtered.isNotEmpty()) {
-            filtered
-        } else {
-            fallbackHistory
-                .filter { it.lastPlayedAtMs >= cutoffMs }
-                .map { entry ->
-                    ListeningPlayEvent(
-                        dayEpoch = dayEpochFor(entry.lastPlayedAtMs),
-                        trackId = entry.trackId,
-                        title = entry.title,
-                        artist = entry.artist,
-                        genre = entry.genre,
-                        coverArtPath = null,
-                        listenedMs = entry.playCount.coerceAtLeast(1) * 120_000L,
-                        playCount = entry.playCount.coerceAtLeast(1),
-                        lastPlayedAtMs = entry.lastPlayedAtMs,
-                    )
-                }
-        }
+        // Deduplicate by (dayEpoch, canonicalTrackKey) defensively so legacy/synced duplicates
+        // never inflate totals even before a write-back merge runs.
+        val dedupedInWindow = mergeEvents(
+            local = events.filter { it.dayEpoch >= cutoffDay && (it.listenedMs > 0L || it.playCount > 0) },
+            remote = emptyList(),
+            nowMs = nowMs,
+        )
+        val effectiveEvents = dedupedInWindow
 
         var totalMs = 0L
         var totalPlays = 0
@@ -255,8 +254,7 @@ object ListeningStatsAggregator {
 
     private fun msToDisplayMinutes(ms: Long): Int {
         if (ms <= 0L) return 0
-        val exactMin = ms / 60_000.0
-        return if (exactMin < 1.0 && ms >= 10_000L) 1 else exactMin.roundToInt()
+        return (ms / 60_000L).toInt()
     }
 
     private fun extractPrimaryArtist(raw: String): String {

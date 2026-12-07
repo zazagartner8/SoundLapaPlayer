@@ -9,7 +9,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.fragment.app.FragmentActivity
-import com.example.data.remote.configureAppCheck
+import com.example.data.remote.configureAppCheckAsync
 import com.example.notifications.AdminNotificationHelper
 import com.example.ui.SoundLapaApp
 
@@ -19,8 +19,6 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        configureAppCheck(this, intent)
-        AdminNotificationHelper.ensureChannels(this)
         extractAdminDeepLink(intent)
         enableEdgeToEdge()
         preferHighestRefreshRate()
@@ -29,6 +27,12 @@ class MainActivity : FragmentActivity() {
                 pendingAdminTabDeepLink = pendingAdminTabDeepLink,
                 onConsumeAdminTabDeepLink = { pendingAdminTabDeepLink = null },
             )
+        }
+        val app = application as SoundLapaApplication
+        val launchIntent = intent
+        window.decorView.post {
+            configureAppCheckAsync(applicationContext, launchIntent, app.appScope)
+            AdminNotificationHelper.ensureChannels(this)
         }
     }
 

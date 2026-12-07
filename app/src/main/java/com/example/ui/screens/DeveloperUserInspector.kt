@@ -24,6 +24,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Block
@@ -41,6 +42,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PlaylistPlay
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -55,6 +57,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -71,13 +74,16 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.example.BuildConfig
 import com.example.data.local.ListeningStatsAggregator
 import com.example.data.local.ListeningStatsPeriod
+import com.example.data.remote.CloudAppUpdatePolicy
 import com.example.data.remote.DeveloperUserFullDetails
 import com.example.data.remote.DeveloperUserOverview
 import com.example.data.remote.formatCloudExactSize
@@ -437,6 +443,23 @@ private fun DeveloperUserOverviewCard(
                                 )
                             }
                         }
+                        if (user.hasForcedUpdate) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(accent.copy(alpha = 0.16f))
+                                    .border(1.dp, accent.copy(alpha = 0.55f), CircleShape)
+                                    .padding(horizontal = 7.dp, vertical = 2.dp),
+                            ) {
+                                Text(
+                                    text = strings.forceUpdate.devUserBadgeForcedUpdate,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = accent,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
                     }
                     if (!user.email.isNullOrBlank()) {
                         Text(
@@ -603,6 +626,7 @@ internal fun DeveloperUserDetailOverlay(
     details: DeveloperUserFullDetails?,
     isLoading: Boolean,
     currentDeveloperUid: String?,
+    defaultUpdatePolicy: CloudAppUpdatePolicy? = null,
     isActionInProgress: Boolean,
     actionStatusMessage: String?,
     playingUserTrackUid: String? = null,
@@ -610,6 +634,8 @@ internal fun DeveloperUserDetailOverlay(
     onPlayUserTrack: (DeveloperUserOverview) -> Unit = {},
     onBanUser: (targetUid: String, reason: String?) -> Unit,
     onUnbanUser: (targetUid: String) -> Unit,
+    onForceUpdateUser: (targetUid: String, minVersionCode: Int, requireImmediate: Boolean, latestVersionName: String?, message: String?, updateUrl: String?) -> Unit = { _, _, _, _, _, _ -> },
+    onClearForcedUpdateUser: (targetUid: String) -> Unit = {},
     onDeleteUserFromServer: (targetUid: String) -> Unit,
     onClearActionStatus: () -> Unit,
     onClose: () -> Unit,
@@ -617,6 +643,7 @@ internal fun DeveloperUserDetailOverlay(
     BackHandler(onBack = onClose)
 
     val strings = LocalAppStrings.current
+    val forceStrings = strings.forceUpdate
     val haptics = rememberSoundLapaHaptics()
     var detailTab by remember { mutableIntStateOf(0) }
     var statsPeriod by remember { mutableStateOf(ListeningStatsPeriod.WEEK) }
@@ -625,6 +652,12 @@ internal fun DeveloperUserDetailOverlay(
     var banReasonInput by remember { mutableStateOf("") }
     var showUnbanDialog by remember { mutableStateOf(false) }
     var showDeleteUserDialog by remember { mutableStateOf(false) }
+    var showForceUpdateDialog by remember { mutableStateOf(false) }
+    var forceImmediateInput by remember { mutableStateOf(true) }
+    var forceMinCodeInput by remember { mutableStateOf((BuildConfig.VERSION_CODE + 1).toString()) }
+    var forceVersionNameInput by remember { mutableStateOf("") }
+    var forceMessageInput by remember { mutableStateOf("") }
+    var forceUrlInput by remember { mutableStateOf("") }
     val dateFormatter = remember { SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault()) }
 
     Surface(
@@ -832,6 +865,45 @@ internal fun DeveloperUserDetailOverlay(
                                 }
                             }
 
+                            overview.forcedUpdateRecord?.let { forcedRecord ->
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = accent.copy(alpha = 0.14f),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .border(1.dp, accent.copy(alpha = 0.48f), RoundedCornerShape(14.dp))
+                                        .testTag("developer_user_forced_update_banner"),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Text(
+                                            text = forceStrings.devCardTitle,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.Bold,
+                                            color = accent,
+                                        )
+                                        Text(
+                                            text = if (forcedRecord.requireImmediate) {
+                                                forceStrings.devTargetedImmediateLabel
+                                            } else {
+                                                "${forceStrings.requiredVersionLabel}: ${forcedRecord.latestVersionName?.let { "v$it " }.orEmpty()}(${forcedRecord.minVersionCode})"
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                        )
+                                        forcedRecord.message?.takeIf { it.isNotBlank() }?.let { msg ->
+                                            Text(
+                                                text = msg,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
                             val isSelf = !currentDeveloperUid.isNullOrBlank() && overview.userId == currentDeveloperUid
                             if (isSelf) {
                                 Text(
@@ -944,6 +1016,69 @@ internal fun DeveloperUserDetailOverlay(
                                                 style = MaterialTheme.typography.labelMedium,
                                             )
                                         }
+                                    }
+                                }
+
+                                if (overview.hasForcedUpdate) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            haptics.confirm()
+                                            onClearActionStatus()
+                                            onClearForcedUpdateUser(overview.userId)
+                                        },
+                                        enabled = !isActionInProgress,
+                                        shape = CircleShape,
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("developer_clear_force_update_user_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.CheckCircle,
+                                            contentDescription = null,
+                                            tint = LiquidMint,
+                                            modifier = Modifier.size(17.dp),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            text = forceStrings.devUserClearForceButton,
+                                            color = LiquidMint,
+                                            fontWeight = FontWeight.SemiBold,
+                                            style = MaterialTheme.typography.labelLarge,
+                                        )
+                                    }
+                                } else {
+                                    OutlinedButton(
+                                        onClick = {
+                                            haptics.tick()
+                                            onClearActionStatus()
+                                            forceImmediateInput = true
+                                            forceMinCodeInput = (defaultUpdatePolicy?.minVersionCode ?: (BuildConfig.VERSION_CODE + 1)).toString()
+                                            forceVersionNameInput = defaultUpdatePolicy?.latestVersionName.orEmpty()
+                                            forceMessageInput = defaultUpdatePolicy?.message.orEmpty()
+                                            forceUrlInput = defaultUpdatePolicy?.updateUrl.orEmpty()
+                                            showForceUpdateDialog = true
+                                        },
+                                        enabled = !isActionInProgress,
+                                        shape = CircleShape,
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("developer_force_update_user_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.SystemUpdate,
+                                            contentDescription = null,
+                                            tint = accent,
+                                            modifier = Modifier.size(17.dp),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            text = forceStrings.devUserForceButton,
+                                            color = accent,
+                                            fontWeight = FontWeight.SemiBold,
+                                            style = MaterialTheme.typography.labelLarge,
+                                        )
                                     }
                                 }
                             }
@@ -1601,6 +1736,106 @@ internal fun DeveloperUserDetailOverlay(
                 },
                 dismissButton = {
                     TextButton(onClick = { showDeleteUserDialog = false }) {
+                        Text(strings.cancel)
+                    }
+                },
+            )
+        }
+
+        if (showForceUpdateDialog) {
+            AlertDialog(
+                onDismissRequest = { showForceUpdateDialog = false },
+                containerColor = MaterialTheme.colorScheme.surface,
+                titleContentColor = MaterialTheme.colorScheme.onSurface,
+                textContentColor = MaterialTheme.colorScheme.onSurface,
+                title = { Text(forceStrings.devUserForceDialogTitle) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = forceStrings.devUserForceDialogMessage(overview.displayName),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = forceStrings.devTargetedImmediateLabel,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f).padding(end = 8.dp),
+                            )
+                            Switch(
+                                checked = forceImmediateInput,
+                                onCheckedChange = { forceImmediateInput = it },
+                                modifier = Modifier.testTag("developer_dialog_force_immediate_switch"),
+                            )
+                        }
+                        if (!forceImmediateInput) {
+                            OutlinedTextField(
+                                value = forceMinCodeInput,
+                                onValueChange = { raw -> forceMinCodeInput = raw.filter { it.isDigit() }.take(7) },
+                                label = { Text(forceStrings.devMinVersionCodeLabel) },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        OutlinedTextField(
+                            value = forceVersionNameInput,
+                            onValueChange = { forceVersionNameInput = it.take(32) },
+                            label = { Text(forceStrings.devLatestVersionNameLabel) },
+                            placeholder = { Text(forceStrings.devLatestVersionNamePlaceholder) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = forceMessageInput,
+                            onValueChange = { forceMessageInput = it.take(500) },
+                            label = { Text(forceStrings.devMessageLabel) },
+                            placeholder = { Text(forceStrings.devMessagePlaceholder) },
+                            minLines = 2,
+                            maxLines = 3,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = forceUrlInput,
+                            onValueChange = { forceUrlInput = it.take(500) },
+                            label = { Text(forceStrings.devUpdateUrlLabel) },
+                            placeholder = { Text(forceStrings.devUpdateUrlPlaceholder) },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            haptics.confirm()
+                            showForceUpdateDialog = false
+                            val parsedMin = forceMinCodeInput.trim().toIntOrNull() ?: (BuildConfig.VERSION_CODE + 1)
+                            onForceUpdateUser(
+                                overview.userId,
+                                parsedMin,
+                                forceImmediateInput,
+                                forceVersionNameInput,
+                                forceMessageInput,
+                                forceUrlInput,
+                            )
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = accent,
+                            contentColor = MaterialTheme.colorScheme.onPrimary,
+                        ),
+                        modifier = Modifier.testTag("developer_confirm_force_update_user_button"),
+                    ) {
+                        Text(forceStrings.devUserForceButton)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showForceUpdateDialog = false }) {
                         Text(strings.cancel)
                     }
                 },

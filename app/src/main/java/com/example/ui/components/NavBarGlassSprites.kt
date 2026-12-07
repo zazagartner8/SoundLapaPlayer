@@ -15,7 +15,6 @@ import android.graphics.Shader
 import android.util.LruCache
 import androidx.annotation.DrawableRes
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -28,20 +27,20 @@ import com.example.R
 import kotlin.math.roundToInt
 
 /**
- * Pre-baked offscreen raster sprites for the iOS-style Liquid Glass bottom navigation bar.
- * - [capsuleBitmap], [lensBitmap], [iconGlowBitmap]: used during active touch/drag/glide.
- * - [frozenTabBitmaps]: 3 pre-composited static snapshots (one per tab index 0..2) drawn as
- *   a single flat `drawImage` call when the navigation bar is idle/untouched (zero animations,
- *   zero per-frame shaders, zero child recompositions until the user touches the bar).
+ * Pre-baked offscreen 3D Liquid Glass bitmaps for [LiquidBottomNavBar].
+ *
+ * All multi-layer drop shadows, blur halos, specular domes, and optical rim strokes are
+ * rasterized ONCE per (size, theme, quantized accent, density) into immutable hardware-uploadable
+ * [ImageBitmap] sprites so every frame of the sliding lens animation runs purely on GPU
+ * RenderNode transforms (`translationX`, `scaleX`, `scaleY`, `alpha`) with zero per-frame blur.
  */
-@Immutable
 internal data class NavBarGlassSprites(
     val capsuleBitmap: ImageBitmap,
+    val capsulePadPx: Int,
     val lensBitmap: ImageBitmap,
+    val lensPadPx: Int,
     val iconGlowBitmap: ImageBitmap,
     val frozenTabBitmaps: List<ImageBitmap>,
-    val capsulePadPx: Int,
-    val lensPadPx: Int,
 )
 
 internal data class NavBarGlassSpriteKey(
@@ -58,22 +57,20 @@ internal data class NavBarGlassSpriteKey(
 )
 
 internal object NavBarGlassSpriteCache {
-    private val cache = object : LruCache<NavBarGlassSpriteKey, NavBarGlassSprites>(4) {}
+    /** 40% softer color intensity on the 3D floating glass lens so it stays refined and airy. */
+    const val LENS_COLOR_INTENSITY_FACTOR: Float = 0.60f
 
-    // Muted lens tint factor (~40% softer color & glow than original intense fill)
-    internal const val LENS_COLOR_INTENSITY_FACTOR: Float = 0.60f
+    private val cache = object : LruCache<NavBarGlassSpriteKey, NavBarGlassSprites>(8) {}
 
     fun clear() {
-        synchronized(cache) {
-            cache.evictAll()
-        }
+        cache.evictAll()
     }
 
     fun quantizeAccentArgb(color: Color): Int {
         val argb = color.toArgb()
-        val a = argb ushr 24 and 0xFF
-        val r = (argb ushr 16 and 0xFF) and 0xF8
-        val g = (argb ushr 8 and 0xFF) and 0xF8
+        val a = (argb ushr 24) and 0xFF
+        val r = ((argb ushr 16) and 0xFF) and 0xF8
+        val g = ((argb ushr 8) and 0xFF) and 0xF8
         val b = (argb and 0xFF) and 0xF8
         return (a shl 24) or (r shl 16) or (g shl 8) or b
     }
@@ -91,42 +88,46 @@ internal object NavBarGlassSpriteCache {
         unselectedIconColor: Color,
         density: Float,
     ): NavBarGlassSprites {
-        val safeCapW = capsuleWidthPx.coerceAtLeast(1)
-        val safeCapH = capsuleHeightPx.coerceAtLeast(1)
+        val safeCapsuleW = capsuleWidthPx.coerceAtLeast(1)
+        val safeCapsuleH = capsuleHeightPx.coerceAtLeast(1)
         val safePillW = pillWidthPx.coerceAtLeast(1)
         val safePillH = pillHeightPx.coerceAtLeast(1)
         val safeGlow = glowSizePx.coerceAtLeast(1)
-        val safeDensity = density.coerceAtLeast(0.5f)
-        val quantized = quantizeAccentArgb(accent)
+        val quantizedAccent = quantizeAccentArgb(accent)
         val unselectedArgb = unselectedIconColor.toArgb()
+        val densityBucket = (density * 100f).roundToInt().coerceAtLeast(100)
+
         val key = NavBarGlassSpriteKey(
-            capsuleWidthPx = safeCapW,
-            capsuleHeightPx = safeCapH,
+            capsuleWidthPx = safeCapsuleW,
+            capsuleHeightPx = safeCapsuleH,
             pillWidthPx = safePillW,
             pillHeightPx = safePillH,
             glowSizePx = safeGlow,
             isDark = isDark,
             isAmoled = isAmoled,
-            quantizedAccentArgb = quantized,
+            quantizedAccentArgb = quantizedAccent,
             unselectedIconArgb = unselectedArgb,
-            densityBucket = (safeDensity * 100f).toInt(),
+            densityBucket = densityBucket,
         )
+
         synchronized(cache) {
             cache.get(key)?.let { return it }
         }
+
         val baked = bakeSprites(
             context = context,
-            capsuleWidthPx = safeCapW,
-            capsuleHeightPx = safeCapH,
+            capsuleWidthPx = safeCapsuleW,
+            capsuleHeightPx = safeCapsuleH,
             pillWidthPx = safePillW,
             pillHeightPx = safePillH,
             glowSizePx = safeGlow,
             isDark = isDark,
             isAmoled = isAmoled,
-            accent = Color(quantized),
+            accent = Color(quantizedAccent),
             unselectedIconArgb = unselectedArgb,
-            density = safeDensity,
+            density = density.coerceAtLeast(1f),
         )
+
         synchronized(cache) {
             cache.put(key, baked)
         }
@@ -146,8 +147,8 @@ internal object NavBarGlassSpriteCache {
         unselectedIconArgb: Int,
         density: Float,
     ): NavBarGlassSprites {
-        val capsulePadPx = (18f * density).toInt().coerceAtLeast(8)
-        val lensPadPx = (11f * density).toInt().coerceAtLeast(6)
+        val capsulePadPx = (20f * density).roundToInt().coerceAtLeast(16)
+        val lensPadPx = (14f * density).roundToInt().coerceAtLeast(12)
 
         val capsuleRaw = bakeCapsuleRawBitmap(
             widthPx = capsuleWidthPx,
@@ -170,20 +171,22 @@ internal object NavBarGlassSpriteCache {
         val glowRaw = bakeIconGlowRawBitmap(
             sizePx = glowSizePx,
             accent = accent,
+            isAmoled = isAmoled,
         )
 
-        val frozenList = List(3) { selectedIdx ->
+        val accentArgb = accent.toArgb()
+        val frozenComposites = List(3) { tabIndex ->
             bakeFrozenCompositeBitmap(
                 context = context,
                 capsuleRaw = capsuleRaw,
-                lensRaw = lensRaw,
-                glowRaw = glowRaw,
+                capsulePadPx = capsulePadPx,
                 capsuleWidthPx = capsuleWidthPx,
                 capsuleHeightPx = capsuleHeightPx,
-                capsulePadPx = capsulePadPx,
+                lensRaw = lensRaw,
                 lensPadPx = lensPadPx,
-                selectedIndex = selectedIdx,
-                accentArgb = accent.toArgb(),
+                glowRaw = glowRaw,
+                selectedIndex = tabIndex,
+                accentArgb = accentArgb,
                 unselectedIconArgb = unselectedIconArgb,
                 density = density,
             ).asImageBitmap()
@@ -191,62 +194,63 @@ internal object NavBarGlassSpriteCache {
 
         return NavBarGlassSprites(
             capsuleBitmap = capsuleRaw.asImageBitmap(),
-            lensBitmap = lensRaw.asImageBitmap(),
-            iconGlowBitmap = glowRaw.asImageBitmap(),
-            frozenTabBitmaps = frozenList,
             capsulePadPx = capsulePadPx,
+            lensBitmap = lensRaw.asImageBitmap(),
             lensPadPx = lensPadPx,
+            iconGlowBitmap = glowRaw.asImageBitmap(),
+            frozenTabBitmaps = frozenComposites,
         )
     }
 
     private fun bakeFrozenCompositeBitmap(
         context: Context?,
         capsuleRaw: Bitmap,
-        lensRaw: Bitmap,
-        glowRaw: Bitmap,
+        capsulePadPx: Int,
         capsuleWidthPx: Int,
         capsuleHeightPx: Int,
-        capsulePadPx: Int,
+        lensRaw: Bitmap,
         lensPadPx: Int,
+        glowRaw: Bitmap,
         selectedIndex: Int,
         accentArgb: Int,
         unselectedIconArgb: Int,
         density: Float,
     ): Bitmap {
-        val composite = Bitmap.createBitmap(capsuleRaw.width, capsuleRaw.height, Bitmap.Config.ARGB_8888)
+        val composite = Bitmap.createBitmap(
+            capsuleRaw.width,
+            capsuleRaw.height,
+            Bitmap.Config.ARGB_8888,
+        )
         val canvas = Canvas(composite)
-        val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        canvas.drawBitmap(capsuleRaw, 0f, 0f, null)
 
-        // 1. Draw capsule layer
-        canvas.drawBitmap(capsuleRaw, 0f, 0f, bitmapPaint)
-
-        // 2. Inner track coordinates matching LiquidBottomNavBar padding (7dp H, 6dp V, 4dp pill inset)
+        // Inner track coordinates matching LiquidBottomNavBar padding (7dp H, 6dp V, 4dp pill inset)
         val innerPadHPx = 7f * density
         val innerPadVPx = 6f * density
+        val pillInsetPx = 4f * density
         val innerWidthPx = (capsuleWidthPx - innerPadHPx * 2f).coerceAtLeast(1f)
         val innerHeightPx = (capsuleHeightPx - innerPadVPx * 2f).coerceAtLeast(1f)
         val slotWidthPx = innerWidthPx / 3f
-        val pillInsetPx = 4f * density
 
         val trackLeft = capsulePadPx + innerPadHPx
         val trackTop = capsulePadPx + innerPadVPx
+
+        // Draw settled 3D lens sprite
         val lensLeft = trackLeft + selectedIndex * slotWidthPx + pillInsetPx - lensPadPx
         val lensTop = trackTop - lensPadPx
+        canvas.drawBitmap(lensRaw, lensLeft, lensTop, null)
 
-        // 3. Draw muted lens sprite at selected tab slot
-        canvas.drawBitmap(lensRaw, lensLeft, lensTop, bitmapPaint)
-
-        // 4. Draw soft radial glow centered under selected icon
+        // Draw settled active icon radial glow
         val activeCenterX = trackLeft + (selectedIndex + 0.5f) * slotWidthPx
         val activeCenterY = trackTop + innerHeightPx / 2f
         canvas.drawBitmap(
             glowRaw,
             activeCenterX - glowRaw.width / 2f,
             activeCenterY - glowRaw.height / 2f,
-            bitmapPaint,
+            null,
         )
 
-        // 5. Draw all 3 navigation icons statically (identical size, tint, scale, and -2dp lift)
+        // Draw settled tab icons
         if (context != null) {
             val iconPairs = arrayOf(
                 R.drawable.ic_nav_home_filled to R.drawable.ic_nav_home_outline,
@@ -482,69 +486,77 @@ internal object NavBarGlassSpriteCache {
         }
         canvas.drawRoundRect(lensRect, cornerRadius, cornerRadius, fillPaint)
 
-        // Clip specular highlights cleanly inside the lens
+        // 3. Top specular glass dome reflection clipped inside lens
         val clipPath = Path().apply {
             addRoundRect(lensRect, cornerRadius, cornerRadius, Path.Direction.CW)
         }
         canvas.save()
         canvas.clipPath(clipPath)
-
-        // 3. Top optical specular catch-light arc (crisp glass shine preserved)
-        val topArcW = widthPx * 0.78f
-        val topArcH = 15f * density
-        val topArcLeft = lensRect.left + (widthPx - topArcW) / 2f
-        val topArcTop = lensRect.top + 2f * density
-        val topArcRect = RectF(topArcLeft, topArcTop, topArcLeft + topArcW, topArcTop + topArcH)
-        val topArcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val specularRect = RectF(
+            lensRect.left,
+            lensRect.top,
+            lensRect.right,
+            lensRect.top + heightPx * 0.56f,
+        )
+        val specularPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
             shader = LinearGradient(
                 0f,
-                topArcRect.top,
+                specularRect.top,
                 0f,
-                topArcRect.bottom,
+                specularRect.bottom,
                 intArrayOf(
-                    Color.White.copy(alpha = if (isDark || isAmoled) 0.24f else 0.68f).toArgb(),
+                    Color.White.copy(alpha = if (isDark || isAmoled) 0.26f else 0.72f).toArgb(),
+                    Color.White.copy(alpha = if (isDark || isAmoled) 0.06f else 0.20f).toArgb(),
                     Color.Transparent.toArgb(),
+                ),
+                floatArrayOf(0f, 0.52f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+        }
+        canvas.drawRect(specularRect, specularPaint)
+
+        // Subtle inner bottom caustic bounce
+        val causticRect = RectF(
+            lensRect.left,
+            lensRect.bottom - heightPx * 0.34f,
+            lensRect.right,
+            lensRect.bottom,
+        )
+        val causticPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            shader = LinearGradient(
+                0f,
+                causticRect.top,
+                0f,
+                causticRect.bottom,
+                intArrayOf(
+                    Color.Transparent.toArgb(),
+                    lerp(accent, Color.White, 0.55f).copy(alpha = 0.20f * k).toArgb(),
                 ),
                 null,
                 Shader.TileMode.CLAMP,
             )
         }
-        canvas.drawRoundRect(topArcRect, topArcH / 2f, topArcH / 2f, topArcPaint)
-
-        // 4. Subtle bottom refraction sheen (~40% calmer accent)
-        val botArcW = widthPx * 0.58f
-        val botArcH = 8f * density
-        val botArcLeft = lensRect.left + (widthPx - botArcW) / 2f
-        val botArcBottom = lensRect.bottom - 2f * density
-        val botArcRect = RectF(botArcLeft, botArcBottom - botArcH, botArcLeft + botArcW, botArcBottom)
-        val botArcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            shader = LinearGradient(
-                0f,
-                botArcRect.top,
-                0f,
-                botArcRect.bottom,
-                intArrayOf(
-                    Color.Transparent.toArgb(),
-                    accent.copy(alpha = (if (isDark || isAmoled) 0.26f else 0.18f) * k).toArgb(),
-                ),
-                null,
-                Shader.TileMode.CLAMP,
-            )
-        }
-        canvas.drawRoundRect(botArcRect, botArcH / 2f, botArcH / 2f, botArcPaint)
+        canvas.drawRect(causticRect, causticPaint)
         canvas.restore()
 
-        // 5. Crisp 1dp optical bevel border (~40% softer accent mid-stop)
-        val borderColors = intArrayOf(
-            Color.White.copy(alpha = if (isDark || isAmoled) 0.44f else 0.88f).toArgb(),
-            accent.copy(alpha = (if (isDark || isAmoled) 0.38f else 0.32f) * k).toArgb(),
-            Color.White.copy(alpha = if (isDark || isAmoled) 0.14f else 0.42f).toArgb(),
-        )
-        val strokeW = (1f * density).coerceAtLeast(1f)
+        // 4. Crisp 1dp refractive specular border rim
+        val rimColors = when {
+            isAmoled || isDark -> intArrayOf(
+                Color.White.copy(alpha = 0.44f).toArgb(),
+                lerp(accent, Color.White, 0.35f).copy(alpha = 0.28f * k).toArgb(),
+                Color.White.copy(alpha = 0.14f).toArgb(),
+            )
+            else -> intArrayOf(
+                Color.White.copy(alpha = 0.96f).toArgb(),
+                accent.copy(alpha = 0.26f * k).toArgb(),
+                Color.White.copy(alpha = 0.60f).toArgb(),
+            )
+        }
+        val strokeW = (1.1f * density).coerceAtLeast(1f)
         val strokeRect = RectF(lensRect).apply { inset(strokeW / 2f, strokeW / 2f) }
-        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeWidth = strokeW
             shader = LinearGradient(
@@ -552,12 +564,12 @@ internal object NavBarGlassSpriteCache {
                 strokeRect.top,
                 0f,
                 strokeRect.bottom,
-                borderColors,
+                rimColors,
                 null,
                 Shader.TileMode.CLAMP,
             )
         }
-        canvas.drawRoundRect(strokeRect, strokeRect.height() / 2f, strokeRect.height() / 2f, borderPaint)
+        canvas.drawRoundRect(strokeRect, strokeRect.height() / 2f, strokeRect.height() / 2f, rimPaint)
 
         return bitmap
     }
@@ -565,27 +577,29 @@ internal object NavBarGlassSpriteCache {
     private fun bakeIconGlowRawBitmap(
         sizePx: Int,
         accent: Color,
+        isAmoled: Boolean,
     ): Bitmap {
         val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         val center = sizePx / 2f
+        val radius = (sizePx / 2f).coerceAtLeast(1f)
         val k = LENS_COLOR_INTENSITY_FACTOR
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
             shader = RadialGradient(
                 center,
                 center,
-                center.coerceAtLeast(1f),
+                radius,
                 intArrayOf(
-                    accent.copy(alpha = 0.30f * k).toArgb(),
-                    accent.copy(alpha = 0.06f * k).toArgb(),
+                    accent.copy(alpha = (if (isAmoled) 0.36f else 0.32f) * k).toArgb(),
+                    accent.copy(alpha = 0.10f * k).toArgb(),
                     Color.Transparent.toArgb(),
                 ),
-                floatArrayOf(0f, 0.58f, 1f),
+                floatArrayOf(0f, 0.55f, 1f),
                 Shader.TileMode.CLAMP,
             )
         }
-        canvas.drawCircle(center, center, center, paint)
+        canvas.drawCircle(center, center, radius, glowPaint)
         return bitmap
     }
 }
@@ -605,7 +619,9 @@ internal fun rememberNavBarGlassSprites(
 ): NavBarGlassSprites {
     val context = LocalContext.current
     val quantizedAccent = remember(accent) { NavBarGlassSpriteCache.quantizeAccentArgb(accent) }
-    val unselectedArgb = remember(unselectedIconColor) { unselectedIconColor.toArgb() }
+    val unselectedArgb = unselectedIconColor.toArgb()
+    val densityBucket = (density * 100f).roundToInt()
+
     return remember(
         capsuleWidthPx,
         capsuleHeightPx,
@@ -616,7 +632,7 @@ internal fun rememberNavBarGlassSprites(
         isAmoled,
         quantizedAccent,
         unselectedArgb,
-        density,
+        densityBucket,
     ) {
         NavBarGlassSpriteCache.getOrBake(
             context = context,
@@ -627,7 +643,7 @@ internal fun rememberNavBarGlassSprites(
             glowSizePx = glowSizePx,
             isDark = isDark,
             isAmoled = isAmoled,
-            accent = Color(quantizedAccent),
+            accent = accent,
             unselectedIconColor = unselectedIconColor,
             density = density,
         )

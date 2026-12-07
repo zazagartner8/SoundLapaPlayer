@@ -30,6 +30,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -46,6 +47,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -63,6 +65,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.PrimaryScrollableTabRow
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -84,9 +87,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.BuildConfig
 import com.example.data.remote.AvatarModerationStatus
 import com.example.data.remote.BugReportStatus
 import com.example.data.remote.CloudAvatarModerationRequest
@@ -156,6 +161,10 @@ fun DeveloperScreen(
     onClearAudioPrefetchCache: () -> Unit = {},
     onClearImageCoverCache: () -> Unit = {},
     onClearAllLocalCaches: () -> Unit = {},
+    onSaveUpdatePolicy: (enabled: Boolean, minVersionCode: Int, latestVersionName: String?, message: String?, updateUrl: String?) -> Unit = { _, _, _, _, _ -> },
+    onClearUpdatePolicyMessage: () -> Unit = {},
+    onForceUpdateUser: (targetUid: String, minVersionCode: Int, requireImmediate: Boolean, latestVersionName: String?, message: String?, updateUrl: String?) -> Unit = { _, _, _, _, _, _ -> },
+    onClearForcedUpdateUser: (targetUid: String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     BackHandler(onBack = onClose)
@@ -696,6 +705,11 @@ fun DeveloperScreen(
                                             onClearAudioPrefetchCache = onClearAudioPrefetchCache,
                                             onClearImageCoverCache = onClearImageCoverCache,
                                             onClearAllLocalCaches = onClearAllLocalCaches,
+                                            onRefreshUsers = onRefreshUsers,
+                                            onSaveUpdatePolicy = onSaveUpdatePolicy,
+                                            onClearUpdatePolicyMessage = onClearUpdatePolicyMessage,
+                                            onForceUpdateUser = onForceUpdateUser,
+                                            onClearForcedUpdateUser = onClearForcedUpdateUser,
                                         )
                                     }
                                 }
@@ -709,17 +723,22 @@ fun DeveloperScreen(
                 state.developerMode.isDeveloperUnlocked &&
                 (state.developerMode.selectedUserDetails != null || state.developerMode.isLoadingUserDetails)
             ) {
+                val inspectedUid = state.developerMode.selectedUserDetails?.overview?.userId
                 DeveloperUserDetailOverlay(
                     details = state.developerMode.selectedUserDetails,
                     isLoading = state.developerMode.isLoadingUserDetails,
                     currentDeveloperUid = state.cloudSync.userId,
-                    isActionInProgress = state.developerMode.isManagingUserAction,
+                    defaultUpdatePolicy = state.cloudSync.appUpdatePolicy,
+                    isActionInProgress = state.developerMode.isManagingUserAction ||
+                        (inspectedUid != null && inspectedUid in state.developerMode.togglingForcedUpdateUids),
                     actionStatusMessage = state.developerMode.userActionMessage,
                     playingUserTrackUid = state.developerMode.playingUserTrackUid,
                     accent = accent,
                     onPlayUserTrack = onPlayUserTrack,
                     onBanUser = onBanUser,
                     onUnbanUser = onUnbanUser,
+                    onForceUpdateUser = onForceUpdateUser,
+                    onClearForcedUpdateUser = onClearForcedUpdateUser,
                     onDeleteUserFromServer = onDeleteUserFromServer,
                     onClearActionStatus = onClearUserActionMessage,
                     onClose = {
@@ -1192,6 +1211,11 @@ private fun DeveloperStorageTabContent(
     onClearAudioPrefetchCache: () -> Unit,
     onClearImageCoverCache: () -> Unit,
     onClearAllLocalCaches: () -> Unit,
+    onRefreshUsers: () -> Unit,
+    onSaveUpdatePolicy: (enabled: Boolean, minVersionCode: Int, latestVersionName: String?, message: String?, updateUrl: String?) -> Unit,
+    onClearUpdatePolicyMessage: () -> Unit,
+    onForceUpdateUser: (targetUid: String, minVersionCode: Int, requireImmediate: Boolean, latestVersionName: String?, message: String?, updateUrl: String?) -> Unit,
+    onClearForcedUpdateUser: (targetUid: String) -> Unit,
 ) {
     val strings = LocalAppStrings.current
     val v35 = strings.v35
@@ -1226,6 +1250,20 @@ private fun DeveloperStorageTabContent(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
+        // 0. Forced Update Policy Control Card (Developer-only)
+        item(key = "forced_update_policy", contentType = "update_policy_card") {
+            DeveloperForceUpdateCard(
+                state = state,
+                accent = accent,
+                onRefreshUsers = onRefreshUsers,
+                onSelectUser = onSelectUser,
+                onSaveUpdatePolicy = onSaveUpdatePolicy,
+                onClearUpdatePolicyMessage = onClearUpdatePolicyMessage,
+                onForceUpdateUser = onForceUpdateUser,
+                onClearForcedUpdateUser = onClearForcedUpdateUser,
+            )
+        }
+
         // 1. Cloud Firestore Card with Entity Breakdown & Top Users
         item(key = "cloud_storage_usage", contentType = "storage_card") {
             Surface(
@@ -1671,3 +1709,545 @@ private fun StorageStatChip(
         )
     }
 }
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DeveloperForceUpdateCard(
+    state: MainUiState,
+    accent: Color,
+    onRefreshUsers: () -> Unit,
+    onSelectUser: (String) -> Unit,
+    onSaveUpdatePolicy: (enabled: Boolean, minVersionCode: Int, latestVersionName: String?, message: String?, updateUrl: String?) -> Unit,
+    onClearUpdatePolicyMessage: () -> Unit,
+    onForceUpdateUser: (targetUid: String, minVersionCode: Int, requireImmediate: Boolean, latestVersionName: String?, message: String?, updateUrl: String?) -> Unit,
+    onClearForcedUpdateUser: (targetUid: String) -> Unit,
+) {
+    val strings = LocalAppStrings.current.forceUpdate
+    val haptics = rememberSoundLapaHaptics()
+    val policy = state.cloudSync.appUpdatePolicy
+    val currentDevUid = state.cloudSync.userId
+
+    var enabled by remember { mutableStateOf(policy?.enabled ?: false) }
+    var minVersionCodeText by remember {
+        mutableStateOf((policy?.minVersionCode ?: BuildConfig.VERSION_CODE).toString())
+    }
+    var latestVersionName by remember { mutableStateOf(policy?.latestVersionName.orEmpty()) }
+    var message by remember { mutableStateOf(policy?.message.orEmpty()) }
+    var updateUrl by remember { mutableStateOf(policy?.updateUrl.orEmpty()) }
+    var requireImmediateForTargets by remember { mutableStateOf(true) }
+    var targetSearchQuery by remember { mutableStateOf("") }
+
+    LaunchedEffect(
+        policy?.enabled,
+        policy?.minVersionCode,
+        policy?.latestVersionName,
+        policy?.message,
+        policy?.updateUrl,
+    ) {
+        if (policy != null) {
+            enabled = policy.enabled
+            minVersionCodeText = policy.minVersionCode.toString()
+            latestVersionName = policy.latestVersionName.orEmpty()
+            message = policy.message.orEmpty()
+            updateUrl = policy.updateUrl.orEmpty()
+        }
+    }
+
+    val parsedMinCode = minVersionCodeText.trim().toIntOrNull()
+    val wouldBlockCurrentBuild = enabled && parsedMinCode != null && parsedMinCode > BuildConfig.VERSION_CODE
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                width = 1.dp,
+                color = if (enabled) accent.copy(alpha = 0.45f) else MaterialTheme.colorScheme.outlineVariant,
+                shape = RoundedCornerShape(26.dp),
+            )
+            .testTag("developer_force_update_card"),
+        shape = RoundedCornerShape(26.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        contentColor = MaterialTheme.colorScheme.onSurface,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(accent.copy(alpha = 0.18f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SystemUpdate,
+                        contentDescription = null,
+                        tint = accent,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = strings.devCardTitle,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "${strings.devCurrentBuildBadge}: v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = accent,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+
+            Text(
+                text = strings.devCardSubtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(MaterialTheme.colorScheme.background.copy(alpha = 0.45f))
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                    Text(
+                        text = strings.devEnabledLabel,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = if (enabled) strings.devEnabledHintActive else strings.devEnabledHintInactive,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (enabled) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = enabled,
+                    onCheckedChange = { checked ->
+                        haptics.tick()
+                        onClearUpdatePolicyMessage()
+                        enabled = checked
+                    },
+                    modifier = Modifier.testTag("developer_force_update_switch"),
+                )
+            }
+
+            OutlinedTextField(
+                value = minVersionCodeText,
+                onValueChange = { raw ->
+                    onClearUpdatePolicyMessage()
+                    minVersionCodeText = raw.filter { it.isDigit() }.take(7)
+                },
+                label = { Text(strings.devMinVersionCodeLabel) },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("developer_force_update_min_code_input"),
+            )
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        haptics.tick()
+                        onClearUpdatePolicyMessage()
+                        minVersionCodeText = BuildConfig.VERSION_CODE.toString()
+                    },
+                    shape = CircleShape,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.testTag("developer_force_update_preset_current"),
+                ) {
+                    Text(
+                        text = "${strings.devQuickCurrentButton} (${BuildConfig.VERSION_CODE})",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+                OutlinedButton(
+                    onClick = {
+                        haptics.tick()
+                        onClearUpdatePolicyMessage()
+                        minVersionCodeText = (BuildConfig.VERSION_CODE + 1).toString()
+                    },
+                    shape = CircleShape,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.testTag("developer_force_update_preset_next"),
+                ) {
+                    Text(
+                        text = "${strings.devQuickNextButton} (${BuildConfig.VERSION_CODE + 1})",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+            }
+
+            OutlinedTextField(
+                value = latestVersionName,
+                onValueChange = {
+                    onClearUpdatePolicyMessage()
+                    latestVersionName = it.take(32)
+                },
+                label = { Text(strings.devLatestVersionNameLabel) },
+                placeholder = { Text(strings.devLatestVersionNamePlaceholder) },
+                singleLine = true,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("developer_force_update_version_name_input"),
+            )
+
+            OutlinedTextField(
+                value = message,
+                onValueChange = {
+                    onClearUpdatePolicyMessage()
+                    message = it.take(500)
+                },
+                label = { Text(strings.devMessageLabel) },
+                placeholder = { Text(strings.devMessagePlaceholder) },
+                minLines = 2,
+                maxLines = 4,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("developer_force_update_message_input"),
+            )
+
+            OutlinedTextField(
+                value = updateUrl,
+                onValueChange = {
+                    onClearUpdatePolicyMessage()
+                    updateUrl = it.take(500)
+                },
+                label = { Text(strings.devUpdateUrlLabel) },
+                placeholder = { Text(strings.devUpdateUrlPlaceholder) },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("developer_force_update_url_input"),
+            )
+
+            Text(
+                text = if (wouldBlockCurrentBuild) {
+                    strings.devPreviewWouldBlockCurrent
+                } else {
+                    strings.devPreviewAllowsCurrent
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = if (wouldBlockCurrentBuild) LiquidRose else LiquidMint,
+                fontWeight = FontWeight.Medium,
+            )
+
+            state.developerMode.updatePolicyMessage?.let { statusMsg ->
+                Text(
+                    text = statusMsg,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = LiquidCyan,
+                    modifier = Modifier.testTag("developer_force_update_status"),
+                )
+            }
+
+            Button(
+                onClick = {
+                    haptics.confirm()
+                    onSaveUpdatePolicy(
+                        enabled,
+                        parsedMinCode ?: -1,
+                        latestVersionName,
+                        message,
+                        updateUrl,
+                    )
+                },
+                enabled = !state.developerMode.isSavingUpdatePolicy,
+                shape = RoundedCornerShape(16.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = accent,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("developer_force_update_save_button"),
+            ) {
+                if (state.developerMode.isSavingUpdatePolicy) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                    )
+                } else {
+                    Text(
+                        text = strings.devSaveButton,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            val targetableUsers = remember(state.developerMode.users, currentDevUid) {
+                state.developerMode.users
+                    .filter { it.userId != currentDevUid }
+                    .sortedWith(
+                        compareByDescending<DeveloperUserOverview> { it.hasForcedUpdate }
+                            .thenByDescending { it.isOnline }
+                            .thenBy { it.displayName.lowercase() },
+                    )
+            }
+            val targetedCount = remember(targetableUsers) {
+                targetableUsers.count { it.hasForcedUpdate }
+            }
+            val filteredTargetUsers = remember(targetableUsers, targetSearchQuery) {
+                val q = targetSearchQuery.trim().lowercase()
+                if (q.isEmpty()) {
+                    targetableUsers.take(12)
+                } else {
+                    targetableUsers.filter { u ->
+                        u.displayName.lowercase().contains(q) ||
+                            (u.username?.lowercase()?.contains(q) == true) ||
+                            (u.email?.lowercase()?.contains(q) == true) ||
+                            (u.appVersion?.lowercase()?.contains(q) == true) ||
+                            u.userId.lowercase().contains(q)
+                    }.take(15)
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = strings.devTargetedSectionTitle,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = strings.devTargetedSectionHint,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(if (targetedCount > 0) accent.copy(alpha = 0.20f) else MaterialTheme.colorScheme.background.copy(alpha = 0.55f))
+                        .border(
+                            1.dp,
+                            if (targetedCount > 0) accent.copy(alpha = 0.55f) else MaterialTheme.colorScheme.outlineVariant,
+                            CircleShape,
+                        )
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                ) {
+                    Text(
+                        text = strings.devTargetedCountBadge(targetedCount),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = if (targetedCount > 0) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(MaterialTheme.colorScheme.background.copy(alpha = 0.45f))
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                    Text(
+                        text = strings.devTargetedImmediateLabel,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = strings.devTargetedImmediateHint,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = requireImmediateForTargets,
+                    onCheckedChange = { checked ->
+                        haptics.tick()
+                        requireImmediateForTargets = checked
+                    },
+                    modifier = Modifier.testTag("developer_force_update_immediate_switch"),
+                )
+            }
+
+            OutlinedTextField(
+                value = targetSearchQuery,
+                onValueChange = { targetSearchQuery = it },
+                placeholder = { Text(strings.devTargetedSearchPlaceholder, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.Search,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                },
+                trailingIcon = if (targetSearchQuery.isNotEmpty()) {
+                    {
+                        IconButton(onClick = { targetSearchQuery = "" }) {
+                            Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                } else {
+                    null
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("developer_force_update_user_search"),
+            )
+
+            if (filteredTargetUsers.isEmpty()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = strings.devTargetedEmptyUsers,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            haptics.tick()
+                            onRefreshUsers()
+                        },
+                        shape = CircleShape,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("developer_force_update_refresh_users"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    filteredTargetUsers.forEach { user ->
+                        val isSavingUser = user.userId in state.developerMode.togglingForcedUpdateUids
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(
+                                    if (user.hasForcedUpdate) {
+                                        accent.copy(alpha = 0.14f)
+                                    } else {
+                                        MaterialTheme.colorScheme.background.copy(alpha = 0.45f)
+                                    },
+                                )
+                                .border(
+                                    width = 1.dp,
+                                    color = if (user.hasForcedUpdate) accent.copy(alpha = 0.45f) else MaterialTheme.colorScheme.outlineVariant,
+                                    shape = RoundedCornerShape(16.dp),
+                                )
+                                .clickable { onSelectUser(user.userId) }
+                                .padding(horizontal = 12.dp, vertical = 8.dp)
+                                .testTag("developer_force_update_user_row_${user.userId}"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            AccountAvatarImage(
+                                avatarUrlOrData = user.photoUrl,
+                                contentDescription = user.displayName,
+                                isGuest = false,
+                                size = 34.dp,
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = user.displayName,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                val metaLine = buildString {
+                                    user.username?.let { append("@$it") }
+                                    user.appVersion?.let { ver ->
+                                        if (isNotEmpty()) append(" • ")
+                                        append("v$ver")
+                                    }
+                                    if (isEmpty()) append(user.accountUid ?: user.userId.take(10))
+                                }
+                                Text(
+                                    text = metaLine,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (isSavingUser) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(22.dp),
+                                    strokeWidth = 2.dp,
+                                    color = accent,
+                                )
+                            } else {
+                                Switch(
+                                    checked = user.hasForcedUpdate,
+                                    onCheckedChange = { shouldForce ->
+                                        haptics.confirm()
+                                        if (shouldForce) {
+                                            onForceUpdateUser(
+                                                user.userId,
+                                                parsedMinCode ?: (BuildConfig.VERSION_CODE + 1),
+                                                requireImmediateForTargets,
+                                                latestVersionName,
+                                                message,
+                                                updateUrl,
+                                            )
+                                        } else {
+                                            onClearForcedUpdateUser(user.userId)
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("developer_force_update_user_switch_${user.userId}"),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Text(
+                text = strings.devLegacyVersionsNote,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
